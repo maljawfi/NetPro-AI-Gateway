@@ -11,6 +11,7 @@ pub mod circuit_breaker;
 pub mod key_rotation;
 pub mod rate_limiter;
 pub mod routing;
+pub mod telemetry;
 
 use axum::{
     body::Body,
@@ -39,6 +40,7 @@ pub use crate::key_rotation::{
 };
 pub use crate::rate_limiter::{RateLimitConfig, RateLimiter};
 pub use crate::routing::{ChainConfig, ModelResolver, ProviderConfig, ResolvedCandidate};
+pub use crate::telemetry::{RequestLogEntry, TelemetryRegistry, UsageSummary};
 
 pub const DEFAULT_CONFIG_FILE: &str = "../gateway-config.json";
 pub const MANUS_MODELS: &[&str] = &["manus-1.6", "manus-1.6-lite", "manus-1.6-max"];
@@ -112,6 +114,7 @@ pub struct AppState {
     pub key_manager: Arc<KeyRotationManager>,
     pub rate_limiter: Arc<RateLimiter>,
     pub response_cache: Arc<ResponseCache>,
+    pub telemetry: Arc<TelemetryRegistry>,
     pub client: reqwest::Client,
     pub port: u16,
 }
@@ -354,6 +357,20 @@ pub async fn get_cache_stats_handler(State(state): State<Arc<AppState>>) -> impl
 pub async fn clear_cache_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     state.response_cache.clear();
     Json(json!({ "ok": true, "message": "تم مسح وتفريغ ذاكرة التخزين المؤقت للاستجابات بنجاح" }))
+}
+
+pub async fn get_telemetry_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let summary = state.telemetry.get_summary();
+    let recent = state.telemetry.get_recent_requests(Some(100));
+    Json(json!({
+        "summary": summary,
+        "recentRequests": recent
+    }))
+}
+
+pub async fn reset_telemetry_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.telemetry.reset();
+    Json(json!({ "ok": true, "message": "تم مسح سجل الطلبات وتصفير إحصاءات الاستهلاك بنجاح" }))
 }
 
 pub async fn list_chains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
@@ -599,6 +616,8 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response, (StatusCode, Json<Value>)> {
+    let request_start = std::time::Instant::now();
+
     // 1. Rate Limiting Check (by client identifier or gateway key)
     if state.rate_limiter.is_enabled() {
         let client_key = headers
@@ -622,6 +641,21 @@ pub async fn chat_completions(
                     .to_string(),
                 ))
                 .unwrap();
+
+            let elapsed = request_start.elapsed().as_millis() as u64;
+            state.telemetry.log_request(
+                "/v1/chat/completions",
+                body.get("model").and_then(|m| m.as_str()).unwrap_or(""),
+                "rate-limited",
+                "rate-limited",
+                "gateway-key",
+                "BYPASS",
+                429,
+                elapsed,
+                0,
+                0,
+            );
+
             return Ok(err_resp);
         }
     }
@@ -646,6 +680,20 @@ pub async fn chat_completions(
 
     if let Some(ref ckey) = cache_key {
         if let Some((cached_bytes, ctype)) = state.response_cache.get(ckey) {
+            let elapsed = request_start.elapsed().as_millis() as u64;
+            state.telemetry.log_request(
+                "/v1/chat/completions",
+                &requested_model,
+                "cache",
+                &requested_model,
+                "cached-response",
+                "HIT",
+                200,
+                elapsed,
+                0,
+                0,
+            );
+
             let resp = Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, ctype)
@@ -716,10 +764,12 @@ pub async fn chat_completions(
                     record_provider_health(&state, provider_id, true).await;
                     provider_succeeded = true;
 
+                    let elapsed = request_start.elapsed().as_millis() as u64;
+                    let masked_key_str = mask_api_key(&active_key);
+
                     // If request is cacheable and successful (and not streaming), store response
                     if let Some(ref ckey) = cache_key {
                         if !is_streaming {
-                            // Extract body bytes for caching
                             let (parts, body_stream) = resp.into_parts();
                             let bytes = axum::body::to_bytes(body_stream, usize::MAX)
                                 .await
@@ -739,9 +789,23 @@ pub async fn chat_completions(
                             if let Ok(val) = HeaderValue::from_str(&attempts.to_string()) {
                                 headers.insert(HeaderName::from_static("x-gateway-fallback-attempts"), val);
                             }
-                            if let Ok(val) = HeaderValue::from_str(&mask_api_key(&active_key)) {
+                            if let Ok(val) = HeaderValue::from_str(&masked_key_str) {
                                 headers.insert(HeaderName::from_static("x-gateway-key-masked"), val);
                             }
+
+                            state.telemetry.log_request(
+                                "/v1/chat/completions",
+                                &requested_model,
+                                provider_id,
+                                &candidate.target_model,
+                                &masked_key_str,
+                                "MISS",
+                                200,
+                                elapsed,
+                                0,
+                                0,
+                            );
+
                             return Ok(new_resp);
                         }
                     }
@@ -757,9 +821,23 @@ pub async fn chat_completions(
                     if let Ok(val) = HeaderValue::from_str(&attempts.to_string()) {
                         headers.insert(HeaderName::from_static("x-gateway-fallback-attempts"), val);
                     }
-                    if let Ok(val) = HeaderValue::from_str(&mask_api_key(&active_key)) {
+                    if let Ok(val) = HeaderValue::from_str(&masked_key_str) {
                         headers.insert(HeaderName::from_static("x-gateway-key-masked"), val);
                     }
+
+                    state.telemetry.log_request(
+                        "/v1/chat/completions",
+                        &requested_model,
+                        provider_id,
+                        &candidate.target_model,
+                        &masked_key_str,
+                        "MISS",
+                        200,
+                        elapsed,
+                        0,
+                        0,
+                    );
+
                     return Ok(resp);
                 }
                 Err((status, err_json)) => {
@@ -779,6 +857,19 @@ pub async fn chat_completions(
                         record_provider_health(&state, provider_id, false).await;
                         break;
                     } else {
+                        let elapsed = request_start.elapsed().as_millis() as u64;
+                        state.telemetry.log_request(
+                            "/v1/chat/completions",
+                            &requested_model,
+                            provider_id,
+                            &candidate.target_model,
+                            &mask_api_key(&active_key),
+                            "MISS",
+                            code,
+                            elapsed,
+                            0,
+                            0,
+                        );
                         return Err((status, err_json));
                     }
                 }
@@ -790,6 +881,20 @@ pub async fn chat_completions(
             record_provider_health(&state, provider_id, false).await;
         }
     }
+
+    let elapsed = request_start.elapsed().as_millis() as u64;
+    state.telemetry.log_request(
+        "/v1/chat/completions",
+        &requested_model,
+        "failed",
+        "failed",
+        "none",
+        "MISS",
+        503,
+        elapsed,
+        0,
+        0,
+    );
 
     Err((
         StatusCode::SERVICE_UNAVAILABLE,
@@ -1192,6 +1297,9 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Cache Stats & Clear
         .route("/api/cache", get(get_cache_stats_handler))
         .route("/api/cache/clear", post(clear_cache_handler))
+        // Telemetry & Usage Metrics
+        .route("/api/telemetry", get(get_telemetry_handler))
+        .route("/api/telemetry/reset", post(reset_telemetry_handler))
         // Providers & Key rotation reset
         .route("/api/providers", get(list_providers).post(add_provider))
         .route("/api/providers/:id", delete(delete_provider))

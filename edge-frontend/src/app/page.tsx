@@ -104,6 +104,31 @@ export default function Dashboard() {
   const [cacheStats, setCacheStats] = useState<CacheStats | null>(null);
   const [cacheSupported, setCacheSupported] = useState<boolean | null>(null);
   const [clearingCache, setClearingCache] = useState(false);
+  const [telemetry, setTelemetry] = useState<{
+    summary: {
+      totalRequests: number;
+      successRequests: number;
+      failedRequests: number;
+      totalLatencyMs: number;
+      totalTokens: number;
+      cacheHits: number;
+      cacheMisses: number;
+    };
+    recentRequests: Array<{
+      timestamp: number;
+      path: string;
+      requestedModel: string;
+      resolvedProvider: string;
+      resolvedModel: string;
+      maskedKey: string;
+      cacheStatus: string;
+      statusCode: number;
+      latencyMs: number;
+      totalTokens: number;
+    }>;
+  } | null>(null);
+  const [telemetrySupported, setTelemetrySupported] = useState<boolean | null>(null);
+  const [resettingTelemetry, setResettingTelemetry] = useState(false);
   const [circuitConfig, setCircuitConfig] = useState<CircuitConfig>({
     failureThreshold: 5,
     recoveryTimeoutSecs: 30,
@@ -111,7 +136,7 @@ export default function Dashboard() {
   });
 
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<"overview" | "providers" | "circuits" | "chains" | "playground">("overview");
+  const [activeTab, setActiveTab] = useState<"overview" | "providers" | "circuits" | "telemetry" | "chains" | "playground">("overview");
 
   // Auto-refresh state
   const [autoRefresh, setAutoRefresh] = useState(false);
@@ -234,6 +259,22 @@ export default function Dashboard() {
       } catch (err) {
         console.warn("Failed fetching /api/cache:", err);
         setCacheSupported(false);
+      }
+
+      // 6. Fetch Telemetry & Recent Requests (graceful fallback)
+      try {
+        const telemetryRes = await fetch("/api/telemetry", { headers });
+        if (telemetryRes.ok) {
+          const telemetryData = await telemetryRes.json();
+          setTelemetry(telemetryData);
+          setTelemetrySupported(true);
+        } else if (telemetryRes.status === 404) {
+          setTelemetry(null);
+          setTelemetrySupported(false);
+        }
+      } catch (err) {
+        console.warn("Failed fetching /api/telemetry:", err);
+        setTelemetrySupported(false);
       }
     } finally {
       setLoading(false);
@@ -360,6 +401,34 @@ export default function Dashboard() {
       showNotice("error", `خطأ أثناء تفريغ الكاش: ${err.message}`);
     } finally {
       setClearingCache(false);
+    }
+  };
+
+  const handleResetTelemetry = async () => {
+    if (!confirm("هل أنت متأكد من مسح سجل الطلبات وتصفير جميع إحصاءات الاستهلاك؟")) return;
+    setResettingTelemetry(true);
+    try {
+      const res = await fetch("/api/telemetry/reset", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: apiKey ? `Bearer ${apiKey}` : "",
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showNotice("success", data.message || "تم مسح سجل الطلبات وإحصاءات الاستهلاك بنجاح.");
+        await fetchGatewayData();
+      } else if (res.status === 404) {
+        showNotice("info", "إحصاءات الطلبات غير مفعّلة في محرك البوابة الحالي (Python).");
+        setTelemetrySupported(false);
+      } else {
+        showNotice("error", `فشل تصفير الإحصاءات: ${data.error?.message || res.statusText}`);
+      }
+    } catch (err: any) {
+      showNotice("error", `خطأ أثناء التصفير: ${err.message}`);
+    } finally {
+      setResettingTelemetry(false);
     }
   };
 
@@ -672,6 +741,23 @@ export default function Dashboard() {
             </div>
             {circuits.some((c) => c.state === "open") && (
               <span className="h-2 w-2 rounded-full bg-rose-500 animate-ping" title="يوجد قاطع مفتوح" />
+            )}
+          </button>
+
+          <button
+            onClick={() => setActiveTab("telemetry")}
+            className={`flex items-center justify-between px-4 py-2.5 rounded-lg text-sm font-medium transition ${
+              activeTab === "telemetry"
+                ? "bg-indigo-600/20 text-indigo-400 border border-indigo-500/30"
+                : "text-slate-400 hover:bg-slate-800/50 hover:text-slate-200"
+            }`}
+          >
+            <div className="flex items-center gap-3">
+              <Activity className="h-4 w-4 text-cyan-400" />
+              <span>إحصاءات الاستهلاك</span>
+            </div>
+            {telemetrySupported === false && (
+              <span className="h-1.5 w-1.5 rounded-full bg-slate-600" title="غير مفعّل في Python" />
             )}
           </button>
 
@@ -1263,6 +1349,166 @@ export default function Dashboard() {
                       </div>
                     </div>
                   ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* ===================== TELEMETRY TAB ===================== */}
+          {activeTab === "telemetry" && (
+            <div className="space-y-6">
+              <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900/40 border border-slate-800 p-4 rounded-xl">
+                <div>
+                  <h2 className="text-lg font-bold text-slate-100 flex items-center gap-2">
+                    <Activity className="h-5 w-5 text-cyan-400" />
+                    إحصاءات الاستهلاك وسجل الطلبات الأخيرة
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-0.5">
+                    تتبع حي لآخر الطلبات، الكمون، الـ Tokens، والمعدل الناجح لكل مزود.
+                  </p>
+                </div>
+
+                {telemetrySupported !== false && (
+                  <button
+                    onClick={handleResetTelemetry}
+                    disabled={resettingTelemetry || !telemetry?.summary?.totalRequests}
+                    className="flex items-center gap-2 px-4 py-2 bg-rose-600/80 hover:bg-rose-600 text-white font-medium text-xs rounded-lg transition disabled:opacity-50 shadow-sm"
+                  >
+                    <RotateCcw className={`h-3.5 w-3.5 ${resettingTelemetry ? "animate-spin" : ""}`} />
+                    {resettingTelemetry ? "جارٍ المسح..." : "مسح الإحصاءات (Reset)"}
+                  </button>
+                )}
+              </div>
+
+              {telemetrySupported === false ? (
+                <div className="bg-slate-900/30 border border-slate-800/60 p-8 rounded-xl text-center text-slate-500 text-sm">
+                  إحصاءات الاستهلاك وسجل الطلبات غير مفعّلة في بوابة Python الحالية.
+                </div>
+              ) : telemetry?.summary ? (
+                <>
+                  {/* Stats Cards */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+                    <div className="bg-slate-900/50 border border-slate-800 p-4 rounded-xl text-center">
+                      <div className="text-[11px] text-slate-400 mb-1">إجمالي الطلبات</div>
+                      <div className="text-xl font-bold text-slate-100 font-mono">
+                        {telemetry.summary.totalRequests.toLocaleString()}
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900/50 border border-slate-800 p-4 rounded-xl text-center">
+                      <div className="text-[11px] text-slate-400 mb-1">الطلبات الناجحة</div>
+                      <div className="text-xl font-bold text-emerald-400 font-mono">
+                        {telemetry.summary.successRequests.toLocaleString()}
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900/50 border border-slate-800 p-4 rounded-xl text-center">
+                      <div className="text-[11px] text-slate-400 mb-1">نسبة النجاح</div>
+                      <div className="text-xl font-bold text-indigo-400 font-mono">
+                        {(() => {
+                          const s = telemetry.summary;
+                          return s.totalRequests > 0
+                            ? `${Math.round((s.successRequests / s.totalRequests) * 100)}%`
+                            : "0%";
+                        })()}
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900/50 border border-slate-800 p-4 rounded-xl text-center">
+                      <div className="text-[11px] text-slate-400 mb-1">متوسط الكمون</div>
+                      <div className="text-xl font-bold text-amber-400 font-mono">
+                        {(() => {
+                          const s = telemetry.summary;
+                          return s.totalRequests > 0
+                            ? `${Math.round(s.totalLatencyMs / s.totalRequests)}ms`
+                            : "0ms";
+                        })()}
+                      </div>
+                    </div>
+
+                    <div className="bg-slate-900/50 border border-slate-800 p-4 rounded-xl text-center">
+                      <div className="text-[11px] text-slate-400 mb-1">إجمالي الـ Tokens</div>
+                      <div className="text-xl font-bold text-cyan-400 font-mono">
+                        {telemetry.summary.totalTokens.toLocaleString()}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Recent Requests Table */}
+                  <div className="bg-slate-900/50 border border-slate-800 rounded-xl overflow-hidden">
+                    <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+                      <h3 className="text-sm font-semibold text-slate-200">آخر 100 طلب مسجل (الأحدث أولاً)</h3>
+                      <span className="text-xs text-slate-400 font-mono">
+                        {telemetry.recentRequests.length} سجل
+                      </span>
+                    </div>
+
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-xs font-mono text-slate-300">
+                        <thead className="bg-slate-950 text-slate-400 text-left">
+                          <tr>
+                            <th className="px-4 py-2.5 font-medium">الوقت</th>
+                            <th className="px-4 py-2.5 font-medium">الموديل</th>
+                            <th className="px-4 py-2.5 font-medium">المزود</th>
+                            <th className="px-4 py-2.5 font-medium">الحالة</th>
+                            <th className="px-4 py-2.5 font-medium">الكاش</th>
+                            <th className="px-4 py-2.5 font-medium">المفتاح</th>
+                            <th className="px-4 py-2.5 font-medium">الكمون</th>
+                            <th className="px-4 py-2.5 font-medium">Tokens</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {telemetry.recentRequests.map((req, idx) => (
+                            <tr key={idx} className="hover:bg-slate-800/20 transition">
+                              <td className="px-4 py-2.5 text-slate-400 whitespace-nowrap">
+                                {new Date(req.timestamp * 1000).toLocaleTimeString("en-US", {
+                                  hour12: false,
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                  second: "2-digit",
+                                })}
+                              </td>
+                              <td className="px-4 py-2.5 font-medium text-slate-200">{req.requestedModel}</td>
+                              <td className="px-4 py-2.5">{req.resolvedProvider}</td>
+                              <td className="px-4 py-2.5">
+                                <span
+                                  className={`px-2 py-0.5 rounded text-[10px] font-sans font-medium ${
+                                    req.statusCode >= 200 && req.statusCode < 300
+                                      ? "bg-emerald-950/60 text-emerald-300 border border-emerald-600/40"
+                                      : "bg-rose-950/60 text-rose-300 border border-rose-600/40"
+                                  }`}
+                                >
+                                  {req.statusCode}
+                                </span>
+                              </td>
+                              <td className="px-4 py-2.5">
+                                {req.cacheStatus === "HIT" ? (
+                                  <span className="px-2 py-0.5 rounded bg-emerald-950/80 text-emerald-300 text-[10px] font-sans border border-emerald-600/50">
+                                    HIT
+                                  </span>
+                                ) : req.cacheStatus === "MISS" ? (
+                                  <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] font-sans border border-slate-700">
+                                    MISS
+                                  </span>
+                                ) : (
+                                  <span className="px-2 py-0.5 rounded bg-slate-800/50 text-slate-500 text-[10px] font-sans">
+                                    {req.cacheStatus}
+                                  </span>
+                                )}
+                              </td>
+                              <td className="px-4 py-2.5 text-amber-300/90">{req.maskedKey}</td>
+                              <td className="px-4 py-2.5 text-slate-400">{req.latencyMs}ms</td>
+                              <td className="px-4 py-2.5 text-cyan-400/90">{req.totalTokens.toLocaleString()}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                </>
+              ) : (
+                <div className="bg-slate-900/30 border border-slate-800/60 p-8 rounded-xl text-center text-slate-500 text-sm">
+                  لا توجد طلبات مسجلة بعد. سيتم تحديث الإحصاءات تلقائياً بعد أول طلب للبوابة.
                 </div>
               )}
             </div>

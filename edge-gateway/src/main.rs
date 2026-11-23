@@ -57,9 +57,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         key_manager.register_or_update(&p.id, p.all_keys());
     }
 
-    // Rate Limiter & Response Cache setup
+    // Rate Limiter & Response Cache & Telemetry setup
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
     let response_cache = Arc::new(ResponseCache::new(config.cache.clone()));
+    let telemetry = Arc::new(edge_gateway::TelemetryRegistry::new(100));
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -74,6 +75,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         key_manager,
         rate_limiter,
         response_cache,
+        telemetry,
         client,
         port,
     });
