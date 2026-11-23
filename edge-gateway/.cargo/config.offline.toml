@@ -1,0 +1,13 @@
+# Configuration template for offline vendored builds
+# Copy or rename this file to .cargo/config.toml when using a vendored directory:
+#   cargo vendor vendor/
+#   cp .cargo/config.offline.toml .cargo/config.toml
+
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
+
+[build]
+offline = true

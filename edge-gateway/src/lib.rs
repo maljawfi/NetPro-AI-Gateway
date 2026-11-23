@@ -1,0 +1,1209 @@
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+
+pub mod cache;
+pub mod circuit_breaker;
+pub mod key_rotation;
+pub mod rate_limiter;
+pub mod routing;
+
+use axum::{
+    body::Body,
+    extract::{Path as AxumPath, State},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{delete, get, post},
+    Json, Router,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{Mutex, RwLock};
+use tower_http::{
+    cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer},
+    trace::TraceLayer,
+};
+use tracing::{error, info, warn};
+
+pub use crate::cache::{CacheStats, ResponseCache, ResponseCacheConfig};
+pub use crate::circuit_breaker::{
+    is_retryable_status, CircuitBreakerConfig, CircuitBreakerRegistry, CircuitSnapshot, CircuitStatus,
+};
+pub use crate::key_rotation::{
+    mask_api_key, KeyRotationManager, KeyState, KeyStatusSnapshot, DEFAULT_KEY_COOLDOWN_SECS,
+};
+pub use crate::rate_limiter::{RateLimitConfig, RateLimiter};
+pub use crate::routing::{ChainConfig, ModelResolver, ProviderConfig, ResolvedCandidate};
+
+pub const DEFAULT_CONFIG_FILE: &str = "../gateway-config.json";
+pub const MANUS_MODELS: &[&str] = &["manus-1.6", "manus-1.6-lite", "manus-1.6-max"];
+pub const DEFAULT_GATEWAY_PORT: u16 = 8787;
+pub const MANUS_TASK_TIMEOUT_SECS: u64 = 600;
+pub const MANUS_POLL_INTERVAL_SECS: u64 = 2;
+pub const MANUS_MAX_POLL_ATTEMPTS: u32 = 300;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub gateway_api_key: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SecurityConfig {
+    #[serde(default)]
+    pub rate_limit_per_min: u32,
+    #[serde(default)]
+    pub allowlist: Vec<String>,
+    #[serde(default)]
+    pub admin_enabled: bool,
+    #[serde(default)]
+    pub admin_username: String,
+    #[serde(default)]
+    pub admin_password_hash: String,
+    #[serde(default)]
+    pub block_crawlers: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayConfig {
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub providers: Vec<ProviderConfig>,
+    #[serde(default)]
+    pub chains: Vec<ChainConfig>,
+    #[serde(default)]
+    pub hidden_models: Vec<String>,
+    #[serde(default)]
+    pub auth: AuthConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
+    #[serde(default)]
+    pub circuit_breaker: CircuitBreakerConfig,
+    #[serde(default)]
+    pub rate_limit: RateLimitConfig,
+    #[serde(default)]
+    pub cache: ResponseCacheConfig,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderHealth {
+    pub status: String,
+    pub ts: f64,
+    pub succ: u64,
+    pub fail: u64,
+}
+
+pub struct AppState {
+    pub config_path: PathBuf,
+    pub config: RwLock<GatewayConfig>,
+    pub config_write_lock: Mutex<()>,
+    pub health: RwLock<HashMap<String, ProviderHealth>>,
+    pub circuit_registry: Arc<CircuitBreakerRegistry>,
+    pub key_manager: Arc<KeyRotationManager>,
+    pub rate_limiter: Arc<RateLimiter>,
+    pub response_cache: Arc<ResponseCache>,
+    pub client: reqwest::Client,
+    pub port: u16,
+}
+
+impl AppState {
+    pub async fn save_config(&self) -> Result<(), String> {
+        let _guard = self.config_write_lock.lock().await;
+        let data = {
+            let cfg = self.config.read().await;
+            serde_json::to_string_pretty(&*cfg).map_err(|e| format!("JSON error: {}", e))?
+        };
+
+        let target_path = &self.config_path;
+        let parent = target_path.parent().unwrap_or_else(|| Path::new("."));
+
+        let random_suffix = uuid::Uuid::new_v4().to_string();
+        let tmp_file_name = format!(".gateway-config.{}.tmp", &random_suffix[..8]);
+        let tmp_path = parent.join(tmp_file_name);
+
+        tokio::fs::write(&tmp_path, data)
+            .await
+            .map_err(|e| format!("Failed to write temporary config {:?}: {}", tmp_path, e))?;
+
+        if let Err(e) = tokio::fs::rename(&tmp_path, target_path).await {
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Err(format!("Failed atomic rename to {:?}: {}", target_path, e));
+        }
+
+        info!("Atomically saved configuration to {:?}", target_path);
+        Ok(())
+    }
+
+    pub async fn get_gateway_key(&self) -> String {
+        self.config.read().await.auth.gateway_api_key.trim().to_string()
+    }
+}
+
+pub fn now_ts() -> f64 {
+    use std::time::SystemTime;
+    SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+pub fn slugify(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash {
+            out.push('-');
+            last_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        format!("p{}", &uuid::Uuid::new_v4().to_string()[..6])
+    } else {
+        trimmed
+    }
+}
+
+pub fn extract_messages_text(messages: &[Value]) -> String {
+    let mut parts = Vec::new();
+    for m in messages {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("user");
+        let content = if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
+            s.to_string()
+        } else if let Some(arr) = m.get("content").and_then(|c| c.as_array()) {
+            let texts: Vec<&str> = arr
+                .iter()
+                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+                .collect();
+            texts.join(" ")
+        } else {
+            "".to_string()
+        };
+
+        match role {
+            "system" => parts.push(format!("[System]\n{}", content)),
+            "assistant" => parts.push(format!("[Previous assistant reply]\n{}", content)),
+            _ => parts.push(content),
+        }
+    }
+    parts.join("\n\n").trim().to_string()
+}
+
+pub fn extract_manus_text(val: &Value, depth: usize) -> Option<String> {
+    if depth > 10 {
+        return None;
+    }
+    match val {
+        Value::String(s) if !s.trim().is_empty() => Some(s.clone()),
+        Value::Array(arr) => {
+            for item in arr {
+                if let Some(t) = extract_manus_text(item, depth + 1) {
+                    return Some(t);
+                }
+            }
+            None
+        }
+        Value::Object(map) => {
+            for key in ["output", "result", "text", "content", "message", "finalMessage", "answer", "delta"] {
+                if let Some(sub) = map.get(key) {
+                    if let Some(t) = extract_manus_text(sub, depth + 1) {
+                        return Some(t);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+pub async fn check_auth(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+    next: Next,
+) -> Result<Response, Response> {
+    let path = req.uri().path().to_string();
+
+    // Exempt paths
+    if path == "/"
+        || path == "/health"
+        || path == "/api/info"
+        || path == "/api/security/status"
+        || path == "/api/login"
+        || path == "/api/auth"
+        || path == "/api/circuit"
+        || path == "/api/circuit-breakers"
+        || path == "/api/cache"
+        || path == "/api/cache/clear"
+    {
+        return Ok(next.run(req).await);
+    }
+
+    let gw_key = state.get_gateway_key().await;
+    if gw_key.is_empty() {
+        return Ok(next.run(req).await);
+    }
+
+    let auth_header = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|h| h.to_str().ok())
+        .unwrap_or("");
+
+    let token = if let Some(stripped) = auth_header.strip_prefix("Bearer ") {
+        stripped.trim()
+    } else if let Some(stripped) = auth_header.strip_prefix("bearer ") {
+        stripped.trim()
+    } else {
+        auth_header.trim()
+    };
+
+    if token == gw_key {
+        Ok(next.run(req).await)
+    } else {
+        let err = json!({
+            "error": {
+                "message": "Invalid gateway API key. Configure it in the admin UI or use 'anykey' if unset."
+            }
+        });
+        Err((StatusCode::UNAUTHORIZED, Json(err)).into_response())
+    }
+}
+
+pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    drop(cfg);
+
+    let snapshots = state.circuit_registry.list_snapshots(&provider_ids);
+    let all_healthy = snapshots.iter().all(|s| s.state != CircuitStatus::Open);
+    let cache_stats = state.response_cache.stats();
+
+    Json(json!({
+        "status": if all_healthy { "ok" } else { "degraded" },
+        "engine": "rust-edge",
+        "port": state.port,
+        "circuitBreakers": snapshots,
+        "cache": cache_stats,
+        "rateLimiterEnabled": state.rate_limiter.is_enabled(),
+        "version": env!("CARGO_PKG_VERSION")
+    }))
+}
+
+pub async fn list_circuits(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    let cb_config = state.circuit_registry.get_config();
+    drop(cfg);
+
+    let snapshots = state.circuit_registry.list_snapshots(&provider_ids);
+    Json(json!({
+        "providers": snapshots,
+        "config": {
+            "failureThreshold": cb_config.failure_threshold,
+            "recoveryTimeoutSecs": cb_config.recovery_timeout_secs,
+            "halfOpenProbes": cb_config.half_open_probes
+        }
+    }))
+}
+
+pub async fn reset_all_circuits(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.circuit_registry.reset(None);
+    Json(json!({ "ok": true, "message": "تمت إعادة ضبط جميع قواطع الدائرة بنجاح" }))
+}
+
+pub async fn reset_one_circuit(
+    State(state): State<Arc<AppState>>,
+    AxumPath(pid): AxumPath<String>,
+) -> impl IntoResponse {
+    state.circuit_registry.reset(Some(&pid));
+    Json(json!({ "ok": true, "provider": pid, "message": "تمت إعادة ضبط قاطع الدائرة" }))
+}
+
+pub async fn reset_provider_keys_handler(
+    State(state): State<Arc<AppState>>,
+    AxumPath(pid): AxumPath<String>,
+) -> impl IntoResponse {
+    state.key_manager.reset_provider_keys(&pid);
+    let key_snapshots = state.key_manager.get_snapshots(&pid);
+    Json(json!({
+        "ok": true,
+        "provider": pid,
+        "message": "تمت إعادة ضبط وتصفير دورة مفاتيح المزود",
+        "keys": key_snapshots
+    }))
+}
+
+pub async fn get_cache_stats_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    Json(state.response_cache.stats())
+}
+
+pub async fn clear_cache_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    state.response_cache.clear();
+    Json(json!({ "ok": true, "message": "تم مسح وتفريغ ذاكرة التخزين المؤقت للاستجابات بنجاح" }))
+}
+
+pub async fn list_chains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    Json(json!({ "chains": cfg.chains }))
+}
+
+pub async fn get_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let gw_key = cfg.auth.gateway_api_key.trim();
+    let key_set = !gw_key.is_empty();
+    let masked = if key_set { mask_api_key(gw_key) } else { "anykey".to_string() };
+
+    let mut models_count = 0usize;
+    for p in &cfg.providers {
+        if p.api_type == "manus" {
+            models_count += MANUS_MODELS.len();
+        } else {
+            models_count += 1;
+        }
+    }
+
+    Json(json!({
+        "baseUrl": format!("http://127.0.0.1:{}/v1", state.port),
+        "apiKeySet": key_set,
+        "apiKeyMasked": masked,
+        "authEnabled": key_set,
+        "api": "openai-completions",
+        "providersCount": cfg.providers.len(),
+        "chainsCount": cfg.chains.len(),
+        "modelsCount": models_count,
+        "modelsTotal": models_count,
+        "hiddenCount": cfg.hidden_models.len(),
+        "rateLimitEnabled": state.rate_limiter.is_enabled(),
+        "cacheEnabled": state.response_cache.is_enabled(),
+        "version": "3.0.0-edge-rust",
+        "port": state.port
+    }))
+}
+
+pub async fn list_providers(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let health_map = state.health.read().await;
+
+    let items: Vec<Value> = cfg
+        .providers
+        .iter()
+        .map(|p| {
+            let h = health_map.get(&p.id).cloned().unwrap_or(ProviderHealth {
+                status: "unknown".to_string(),
+                ts: 0.0,
+                succ: 0,
+                fail: 0,
+            });
+
+            let (sample, count) = if p.api_type == "manus" {
+                (MANUS_MODELS.to_vec(), MANUS_MODELS.len())
+            } else {
+                (vec![], 0)
+            };
+
+            let circuit_status = state.circuit_registry.get_status(&p.id);
+            let key_snapshots = state.key_manager.get_snapshots(&p.id);
+            let total_keys = key_snapshots.len().max(p.all_keys().len());
+            let primary_masked = mask_api_key(&p.primary_key());
+
+            json!({
+                "id": p.id,
+                "name": p.name,
+                "baseUrl": p.base_url,
+                "apiType": p.api_type,
+                "authStyle": p.auth_style,
+                "apiKeyMasked": primary_masked,
+                "keysCount": total_keys,
+                "keysStatus": key_snapshots,
+                "modelsCount": count,
+                "modelsSample": sample,
+                "health": h,
+                "circuitState": circuit_status
+            })
+        })
+        .collect();
+
+    Json(json!({ "providers": items }))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateProviderReq {
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub base_url: String,
+    #[serde(default, alias = "api_key")]
+    pub api_key: Option<String>,
+    #[serde(default, alias = "api_keys")]
+    pub api_keys: Option<Vec<String>>,
+    pub api_type: Option<String>,
+    pub auth_style: Option<String>,
+}
+
+pub async fn add_provider(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<CreateProviderReq>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    if payload.base_url.trim().is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "baseUrl مطلوب"}})),
+        ));
+    }
+
+    let mut cfg = state.config.write().await;
+    let name = payload.name.unwrap_or_else(|| "provider".to_string());
+    let raw_id = payload.id.unwrap_or_else(|| slugify(&name));
+    let mut id = slugify(&raw_id);
+
+    let existing_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    if existing_ids.contains(&id) {
+        let mut idx = 2;
+        while existing_ids.contains(&format!("{}-{}", id, idx)) {
+            idx += 1;
+        }
+        id = format!("{}-{}", id, idx);
+    }
+
+    let api_type = payload.api_type.unwrap_or_else(|| "openai".to_string());
+    let auth_style = payload.auth_style.unwrap_or_else(|| {
+        if api_type == "manus" {
+            "api_key".to_string()
+        } else {
+            "bearer".to_string()
+        }
+    });
+
+    let primary_key = payload.api_key.unwrap_or_default();
+    let multiple_keys = payload.api_keys.unwrap_or_default();
+
+    let new_provider = ProviderConfig {
+        id: id.clone(),
+        name,
+        base_url: payload.base_url.trim_end_matches('/').to_string(),
+        api_key: primary_key,
+        api_keys: multiple_keys,
+        api_type,
+        auth_style,
+    };
+
+    state.key_manager.register_or_update(&id, new_provider.all_keys());
+
+    cfg.providers.push(new_provider.clone());
+    drop(cfg);
+
+    if let Err(e) = state.save_config().await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": format!("فشل حفظ الإعدادات: {}", e)}})),
+        ));
+    }
+
+    let masked_primary = mask_api_key(&new_provider.primary_key());
+    let keys_count = new_provider.all_keys().len();
+
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "id": new_provider.id,
+            "name": new_provider.name,
+            "baseUrl": new_provider.base_url,
+            "apiType": new_provider.api_type,
+            "authStyle": new_provider.auth_style,
+            "apiKeyMasked": masked_primary,
+            "keysCount": keys_count
+        })),
+    ))
+}
+
+pub async fn delete_provider(
+    State(state): State<Arc<AppState>>,
+    AxumPath(pid): AxumPath<String>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    let mut cfg = state.config.write().await;
+    let original_len = cfg.providers.len();
+    cfg.providers.retain(|p| p.id != pid);
+
+    if cfg.providers.len() == original_len {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {"message": "المزود غير موجود"}})),
+        ));
+    }
+
+    state.key_manager.remove_provider(&pid);
+
+    drop(cfg);
+    if let Err(e) = state.save_config().await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {"message": format!("فشل تحديث الإعدادات: {}", e)}})),
+        ));
+    }
+
+    Ok(Json(json!({ "deleted": pid })))
+}
+
+pub async fn list_models(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let cfg = state.config.read().await;
+    let mut models = Vec::new();
+
+    for p in &cfg.providers {
+        if p.api_type == "manus" {
+            for m in MANUS_MODELS {
+                models.push(json!({
+                    "id": format!("{}/{}", p.id, m),
+                    "object": "model",
+                    "created": 1700000000,
+                    "owned_by": p.id
+                }));
+            }
+        } else {
+            models.push(json!({
+                "id": format!("{}/default", p.id),
+                "object": "model",
+                "created": 1700000000,
+                "owned_by": p.id
+            }));
+        }
+    }
+
+    for c in &cfg.chains {
+        models.push(json!({
+            "id": c.alias,
+            "object": "model",
+            "created": 1700000000,
+            "owned_by": "chain"
+        }));
+    }
+
+    Json(json!({ "object": "list", "data": models }))
+}
+
+pub async fn chat_completions(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    // 1. Rate Limiting Check (by client identifier or gateway key)
+    if state.rate_limiter.is_enabled() {
+        let client_key = headers
+            .get(header::AUTHORIZATION)
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("global_client");
+
+        if let Err(retry_after) = state.rate_limiter.check_allowed(client_key) {
+            let mut err_resp = Response::builder()
+                .status(StatusCode::TOO_MANY_REQUESTS)
+                .header(header::RETRY_AFTER, retry_after.to_string())
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "error": {
+                            "message": format!("Rate limit exceeded. Try again in {} seconds.", retry_after),
+                            "type": "rate_limit_error",
+                            "code": 429
+                        }
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            return Ok(err_resp);
+        }
+    }
+
+    let requested_model = body
+        .get("model")
+        .and_then(|m| m.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let is_streaming = body
+        .get("stream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // 2. Response Cache Lookup (if enabled, non-streaming, deterministic)
+    let cache_key = if state.response_cache.is_cacheable_request(&body) {
+        Some(state.response_cache.compute_key(&requested_model, &body))
+    } else {
+        None
+    };
+
+    if let Some(ref ckey) = cache_key {
+        if let Some((cached_bytes, ctype)) = state.response_cache.get(ckey) {
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, ctype)
+                .header(HeaderName::from_static("x-gateway-cache"), "HIT")
+                .body(Body::from(cached_bytes))
+                .unwrap();
+            return Ok(resp);
+        }
+    }
+
+    let (providers, chains) = {
+        let cfg = state.config.read().await;
+        (cfg.providers.clone(), cfg.chains.clone())
+    };
+
+    let candidates = ModelResolver::resolve_candidates(
+        &requested_model,
+        &providers,
+        &chains,
+        &state.circuit_registry,
+    );
+
+    if candidates.is_empty() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": {
+                "message": format!("لا يوجد مزود صالح للموديل أو السلسلة: {}", requested_model),
+                "type": "invalid_request_error",
+                "param": "model",
+                "code": "model_not_found"
+            }})),
+        ));
+    }
+
+    let mut attempts = 0u32;
+    let mut last_error_message = String::new();
+
+    for candidate in &candidates {
+        attempts += 1;
+        let provider_id = &candidate.provider.id;
+
+        if !state.circuit_registry.is_allowed(provider_id) {
+            warn!("Skipping provider {} because Circuit Breaker is OPEN", provider_id);
+            continue;
+        }
+
+        let total_keys = candidate.provider.all_keys().len().max(1);
+        let mut key_attempts = 0usize;
+        let mut provider_succeeded = false;
+
+        while key_attempts < total_keys {
+            key_attempts += 1;
+
+            let (active_key, key_idx) = match state.key_manager.acquire_key(provider_id) {
+                Some(pair) => pair,
+                None => (candidate.provider.primary_key(), 0),
+            };
+
+            let result = if candidate.provider.api_type == "manus" {
+                execute_manus_chat(&state, &candidate.provider, &active_key, &candidate.target_model, &body).await
+            } else {
+                execute_openai_proxy(&state, &candidate.provider, &active_key, &candidate.target_model, &body, is_streaming).await
+            };
+
+            match result {
+                Ok(mut resp) => {
+                    state.circuit_registry.record_success(provider_id);
+                    record_provider_health(&state, provider_id, true).await;
+                    provider_succeeded = true;
+
+                    // If request is cacheable and successful (and not streaming), store response
+                    if let Some(ref ckey) = cache_key {
+                        if !is_streaming {
+                            // Extract body bytes for caching
+                            let (parts, body_stream) = resp.into_parts();
+                            let bytes = axum::body::to_bytes(body_stream, usize::MAX)
+                                .await
+                                .unwrap_or_default();
+
+                            state.response_cache.put(ckey, bytes.to_vec(), "application/json");
+
+                            let mut new_resp = Response::from_parts(parts, Body::from(bytes));
+                            let headers = new_resp.headers_mut();
+                            headers.insert(HeaderName::from_static("x-gateway-cache"), HeaderValue::from_static("MISS"));
+                            if let Ok(val) = HeaderValue::from_str(provider_id) {
+                                headers.insert(HeaderName::from_static("x-gateway-provider"), val);
+                            }
+                            if let Ok(val) = HeaderValue::from_str(&candidate.target_model) {
+                                headers.insert(HeaderName::from_static("x-gateway-model"), val);
+                            }
+                            if let Ok(val) = HeaderValue::from_str(&attempts.to_string()) {
+                                headers.insert(HeaderName::from_static("x-gateway-fallback-attempts"), val);
+                            }
+                            if let Ok(val) = HeaderValue::from_str(&mask_api_key(&active_key)) {
+                                headers.insert(HeaderName::from_static("x-gateway-key-masked"), val);
+                            }
+                            return Ok(new_resp);
+                        }
+                    }
+
+                    let headers = resp.headers_mut();
+                    headers.insert(HeaderName::from_static("x-gateway-cache"), HeaderValue::from_static("MISS"));
+                    if let Ok(val) = HeaderValue::from_str(provider_id) {
+                        headers.insert(HeaderName::from_static("x-gateway-provider"), val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&candidate.target_model) {
+                        headers.insert(HeaderName::from_static("x-gateway-model"), val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&attempts.to_string()) {
+                        headers.insert(HeaderName::from_static("x-gateway-fallback-attempts"), val);
+                    }
+                    if let Ok(val) = HeaderValue::from_str(&mask_api_key(&active_key)) {
+                        headers.insert(HeaderName::from_static("x-gateway-key-masked"), val);
+                    }
+                    return Ok(resp);
+                }
+                Err((status, err_json)) => {
+                    let code = status.as_u16();
+                    let err_msg = err_json["error"]["message"].as_str().unwrap_or("Upstream error").to_string();
+                    last_error_message = err_msg;
+
+                    if code == 429 || code == 401 || code == 403 {
+                        warn!(
+                            "Key index {} on provider {} hit HTTP {}. Triggering key rotation...",
+                            key_idx, provider_id, code
+                        );
+                        state.key_manager.mark_key_failed(provider_id, key_idx);
+                        continue;
+                    } else if is_retryable_status(code) {
+                        state.circuit_registry.record_failure(provider_id);
+                        record_provider_health(&state, provider_id, false).await;
+                        break;
+                    } else {
+                        return Err((status, err_json));
+                    }
+                }
+            }
+        }
+
+        if !provider_succeeded {
+            state.circuit_registry.record_failure(provider_id);
+            record_provider_health(&state, provider_id, false).await;
+        }
+    }
+
+    Err((
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(json!({
+            "error": {
+                "message": format!("All candidates for model '{}' failed. Last error: {}", requested_model, last_error_message),
+                "type": "upstream_error",
+                "param": Value::Null,
+                "code": "all_fallbacks_exhausted"
+            }
+        })),
+    ))
+}
+
+pub async fn record_provider_health(state: &AppState, pid: &str, ok: bool) {
+    let mut hm = state.health.write().await;
+    let entry = hm.entry(pid.to_string()).or_insert(ProviderHealth {
+        status: if ok { "ok".to_string() } else { "fail".to_string() },
+        ts: now_ts(),
+        succ: 0,
+        fail: 0,
+    });
+    entry.status = if ok { "ok".to_string() } else { "fail".to_string() };
+    entry.ts = now_ts();
+    if ok {
+        entry.succ += 1;
+    } else {
+        entry.fail += 1;
+    }
+}
+
+pub async fn execute_manus_chat(
+    state: &AppState,
+    provider: &ProviderConfig,
+    active_key: &str,
+    model: &str,
+    body: &Value,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let messages = body
+        .get("messages")
+        .and_then(|m| m.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let prompt = extract_messages_text(&messages);
+
+    let base = provider.base_url.trim_end_matches('/');
+    let create_url = format!("{}/v1/tasks", base);
+
+    let payload = json!({
+        "prompt": &prompt[..prompt.len().min(120000)],
+        "model": model
+    });
+
+    let mut req_builder = state
+        .client
+        .post(&create_url)
+        .json(&payload)
+        .header(header::ACCEPT, "application/json");
+
+    if provider.auth_style == "api_key" {
+        req_builder = req_builder.header("API_KEY", active_key);
+    } else {
+        req_builder = req_builder.header(header::AUTHORIZATION, format!("Bearer {}", active_key));
+    }
+
+    let resp = req_builder.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {
+                "message": format!("فشل الاتصال بـ Manus: {}", e),
+                "type": "upstream_error",
+                "param": Value::Null,
+                "code": "upstream_connect_failed"
+            }})),
+        )
+    })?;
+
+    let status = resp.status();
+    let raw_text = resp.text().await.unwrap_or_default();
+
+    if !status.is_success() {
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({
+                "error": {
+                    "message": format!("Manus create task failed (HTTP {}): {}", status.as_u16(), raw_text),
+                    "type": "upstream_error",
+                    "param": Value::Null,
+                    "code": "create_task_failed"
+                }
+            })),
+        ));
+    }
+
+    let created: Value = serde_json::from_str(&raw_text).map_err(|_| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {
+                "message": "Manus create response is not valid JSON",
+                "type": "upstream_error",
+                "param": Value::Null,
+                "code": "invalid_upstream_json"
+            }})),
+        )
+    })?;
+
+    let task_id = created
+        .get("task_id")
+        .or_else(|| created.get("id"))
+        .or_else(|| created.get("taskId"))
+        .or_else(|| created.get("data").and_then(|d| d.get("task_id")))
+        .or_else(|| created.get("data").and_then(|d| d.get("id")))
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": {
+                    "message": format!("Manus لم ترجع معرف المهمة: {}", raw_text),
+                    "type": "upstream_error",
+                    "param": Value::Null,
+                    "code": "missing_task_id"
+                }})),
+            )
+        })?
+        .to_string();
+
+    let poll_url = format!("{}/v1/tasks/{}", base, task_id);
+    let deadline = std::time::Instant::now() + Duration::from_secs(MANUS_TASK_TIMEOUT_SECS);
+    let mut final_text = String::new();
+    let mut attempts = 0u32;
+    let mut poll_error: Option<String> = None;
+
+    while std::time::Instant::now() < deadline && attempts < MANUS_MAX_POLL_ATTEMPTS {
+        attempts += 1;
+        tokio::time::sleep(Duration::from_secs(MANUS_POLL_INTERVAL_SECS)).await;
+
+        let mut p_req = state
+            .client
+            .get(&poll_url)
+            .header(header::ACCEPT, "application/json");
+
+        if provider.auth_style == "api_key" {
+            p_req = p_req.header("API_KEY", active_key);
+        } else {
+            p_req = p_req.header(header::AUTHORIZATION, format!("Bearer {}", active_key));
+        }
+
+        match p_req.send().await {
+            Ok(p_res) => {
+                let p_status = p_res.status();
+                if p_status.is_success() {
+                    if let Ok(p_val) = p_res.json::<Value>().await {
+                        let task_obj = p_val.get("data").unwrap_or(&p_val);
+                        let state_str = task_obj
+                            .get("status")
+                            .or_else(|| task_obj.get("state"))
+                            .and_then(|s| s.as_str())
+                            .unwrap_or("")
+                            .to_lowercase();
+
+                        if matches!(
+                            state_str.as_str(),
+                            "finished" | "completed" | "success" | "succeeded" | "done" | "complete"
+                        ) {
+                            if let Some(t) = extract_manus_text(task_obj, 0) {
+                                final_text = t;
+                                break;
+                            }
+                        } else if matches!(
+                            state_str.as_str(),
+                            "failed" | "error" | "cancelled" | "canceled" | "stopped"
+                        ) {
+                            return Err((
+                                StatusCode::BAD_GATEWAY,
+                                Json(json!({"error": {
+                                    "message": format!("فشلت مهمة Manus: status={}", state_str),
+                                    "type": "upstream_error",
+                                    "param": "status",
+                                    "code": "task_failed"
+                                }})),
+                            ));
+                        }
+                    }
+                } else {
+                    poll_error = Some(format!("HTTP {}", p_status.as_u16()));
+                }
+            }
+            Err(e) => {
+                poll_error = Some(e.to_string());
+            }
+        }
+    }
+
+    if final_text.is_empty() {
+        let msg = if let Some(err) = poll_error {
+            format!("انتهت مهلة استطلاع Manus أو تعذر استخراج النص (آخر خطأ: {})", err)
+        } else {
+            format!("انتهت مهلة انتظار مهمة Manus بعد {} ثانية و {} محاولة", MANUS_TASK_TIMEOUT_SECS, attempts)
+        };
+        return Err((
+            StatusCode::GATEWAY_TIMEOUT,
+            Json(json!({"error": {
+                "message": msg,
+                "type": "timeout_error",
+                "param": Value::Null,
+                "code": "task_timeout"
+            }})),
+        ));
+    }
+
+    let is_streaming = body.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
+
+    if is_streaming {
+        let chunk_id = format!("chatcmpl-manus-{}", task_id);
+        let first_chunk = json!({
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "role": "assistant" },
+                "finish_reason": Value::Null
+            }]
+        });
+        let content_chunk = json!({
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": { "content": final_text },
+                "finish_reason": Value::Null
+            }]
+        });
+        let last_chunk = json!({
+            "id": chunk_id,
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+
+        let sse_body = format!(
+            "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            first_chunk, content_chunk, last_chunk
+        );
+
+        let response = Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache, no-transform")
+            .header(HeaderName::from_static("x-accel-buffering"), "no")
+            .body(Body::from(sse_body))
+            .unwrap();
+
+        Ok(response)
+    } else {
+        let res_obj = json!({
+            "id": format!("chatcmpl-manus-{}", task_id),
+            "object": "chat.completion",
+            "created": chrono::Utc::now().timestamp(),
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": final_text
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": prompt.len().max(1) / 4,
+                "completion_tokens": final_text.len().max(1) / 4,
+                "total_tokens": (prompt.len() + final_text.len()).max(1) / 4
+            },
+            "manusTaskId": task_id
+        });
+
+        Ok((StatusCode::OK, Json(res_obj)).into_response())
+    }
+}
+
+pub async fn execute_openai_proxy(
+    state: &AppState,
+    provider: &ProviderConfig,
+    active_key: &str,
+    inner_model: &str,
+    body: &Value,
+    is_streaming: bool,
+) -> Result<Response, (StatusCode, Json<Value>)> {
+    let mut rewritten = body.clone();
+    if let Some(obj) = rewritten.as_object_mut() {
+        obj.insert("model".to_string(), Value::String(inner_model.to_string()));
+    }
+
+    let url = format!("{}/chat/completions", provider.base_url.trim_end_matches('/'));
+
+    let mut req_builder = state
+        .client
+        .post(&url)
+        .json(&rewritten);
+
+    if is_streaming {
+        req_builder = req_builder.header(header::ACCEPT, "text/event-stream");
+    } else {
+        req_builder = req_builder.header(header::ACCEPT, "application/json");
+    }
+
+    if provider.auth_style == "api_key" {
+        req_builder = req_builder.header("API_KEY", active_key);
+    } else if provider.auth_style == "x_api_key" {
+        req_builder = req_builder.header("X-API-Key", active_key);
+    } else {
+        req_builder = req_builder.header(header::AUTHORIZATION, format!("Bearer {}", active_key));
+    }
+
+    let res = req_builder.send().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {
+                "message": format!("Upstream request failed: {}", e),
+                "type": "upstream_error",
+                "param": Value::Null,
+                "code": "upstream_connect_failed"
+            }})),
+        )
+    })?;
+
+    let status = res.status();
+    if !status.is_success() {
+        let err_body = res.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY),
+            Json(json!({
+                "error": {
+                    "message": format!("Upstream returned error (HTTP {}): {}", status.as_u16(), err_body),
+                    "type": "upstream_error",
+                    "param": Value::Null,
+                    "code": format!("upstream_{}", status.as_u16())
+                }
+            })),
+        ));
+    }
+
+    let mut resp_builder = Response::builder().status(status);
+
+    if is_streaming {
+        resp_builder = resp_builder
+            .header(header::CONTENT_TYPE, "text/event-stream")
+            .header(header::CACHE_CONTROL, "no-cache, no-transform")
+            .header(HeaderName::from_static("x-accel-buffering"), "no");
+
+        let stream = res.bytes_stream();
+        let body = Body::from_stream(stream);
+        let response = resp_builder.body(body).unwrap();
+        Ok(response)
+    } else {
+        resp_builder = resp_builder.header(header::CONTENT_TYPE, "application/json");
+        let body_bytes = res.bytes().await.unwrap_or_default();
+        let response = resp_builder.body(Body::from(body_bytes)).unwrap();
+        Ok(response)
+    }
+}
+
+pub fn build_app(state: Arc<AppState>) -> Router {
+    let allowed_origins = [
+        "http://localhost:3000".parse::<HeaderValue>().unwrap(),
+        "http://127.0.0.1:3000".parse::<HeaderValue>().unwrap(),
+    ];
+
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed_origins))
+        .allow_methods(AllowMethods::list([
+            Method::GET,
+            Method::POST,
+            Method::PUT,
+            Method::DELETE,
+            Method::OPTIONS,
+        ]))
+        .allow_headers(AllowHeaders::list([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::ACCEPT,
+            header::HeaderName::from_static("x-admin-session"),
+            header::HeaderName::from_static("x-requested-with"),
+        ]))
+        .max_age(Duration::from_secs(86400));
+
+    Router::new()
+        // Health / Info / Circuit Breakers
+        .route("/health", get(health_check))
+        .route("/api/info", get(get_info))
+        .route("/api/circuit", get(list_circuits))
+        .route("/api/circuit/reset", post(reset_all_circuits))
+        .route("/api/circuit/:id", delete(reset_one_circuit))
+        .route("/api/circuit-breakers", get(list_circuits))
+        // Cache Stats & Clear
+        .route("/api/cache", get(get_cache_stats_handler))
+        .route("/api/cache/clear", post(clear_cache_handler))
+        // Providers & Key rotation reset
+        .route("/api/providers", get(list_providers).post(add_provider))
+        .route("/api/providers/:id", delete(delete_provider))
+        .route("/api/providers/:id/keys/reset", post(reset_provider_keys_handler))
+        // Chains
+        .route("/api/chains", get(list_chains))
+        // OpenAI-compatible
+        .route("/v1/models", get(list_models))
+        .route("/v1/chat/completions", post(chat_completions))
+        // Layer stack
+        .layer(middleware::from_fn_with_state(state.clone(), check_auth))
+        .layer(TraceLayer::new_for_http())
+        .layer(cors)
+        .with_state(state)
+}

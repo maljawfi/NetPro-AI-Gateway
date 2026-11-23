@@ -1,0 +1,31 @@
+# Logs
+logs/
+*.log
+
+# Runtime PIDs and temp files
+.run/
+*.pid
+*.tmp
+
+# Python artifacts
+__pycache__/
+*.pyc
+
+# Rust artifacts
+edge-gateway/target/
+edge-gateway/vendor/
+edge-gateway/.cargo/config.toml
+
+# Node / Next.js artifacts
+edge-frontend/node_modules/
+edge-frontend/.next/
+edge-frontend/out/
+edge-frontend/build/
+
+# Real Gateway config (never commit real secrets)
+gateway-config.json
+*.gateway-config.*.tmp
+
+# Backups
+backups/
+

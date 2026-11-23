@@ -1,0 +1,9 @@
+# Configuration template for local proxy builds (e.g. Clash/V2Ray on port 7890)
+# Copy to .cargo/config.toml when working behind a local proxy:
+#   cp .cargo/config.proxy.toml .cargo/config.toml
+
+[http]
+proxy = "http://127.0.0.1:7890"
+
+[https]
+proxy = "http://127.0.0.1:7890"

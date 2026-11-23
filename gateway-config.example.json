@@ -1,0 +1,86 @@
+{
+  "port": 8787,
+  "providers": [
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "baseUrl": "https://api.openai.com/v1",
+      "apiKey": "sk-replace-me-1",
+      "apiKeys": [
+        "sk-replace-me-2",
+        "sk-replace-me-3"
+      ],
+      "apiType": "openai",
+      "authStyle": "bearer"
+    },
+    {
+      "id": "deepseek",
+      "name": "DeepSeek",
+      "baseUrl": "https://api.deepseek.com/v1",
+      "apiKey": "sk-replace-me-deepseek",
+      "apiKeys": [],
+      "apiType": "openai",
+      "authStyle": "bearer"
+    },
+    {
+      "id": "manus1",
+      "name": "Manus AI",
+      "baseUrl": "https://api.manus.ai",
+      "apiKey": "sk-replace-me-manus",
+      "apiKeys": [],
+      "apiType": "manus",
+      "authStyle": "api_key"
+    }
+  ],
+  "chains": [
+    {
+      "alias": "fast",
+      "members": [
+        "deepseek/deepseek-chat",
+        "openai/gpt-4o-mini"
+      ],
+      "strategy": "round_robin",
+      "weights": {}
+    },
+    {
+      "alias": "smart",
+      "members": [
+        "openai/gpt-4o",
+        "manus1/manus-1.6"
+      ],
+      "strategy": "round_robin",
+      "weights": {}
+    }
+  ],
+  "hiddenModels": [],
+  "auth": {
+    "gatewayApiKey": "sk-gw-replace-me"
+  },
+  "security": {
+    "rateLimitPerMin": 120,
+    "allowlist": [
+      "127.0.0.1",
+      "192.168.1.0/24"
+    ],
+    "adminEnabled": true,
+    "adminUsername": "admin",
+    "adminPasswordHash": "pbkdf2$100000$replace_this_salt$replace_this_hash",
+    "blockCrawlers": true
+  },
+  "circuitBreaker": {
+    "failureThreshold": 5,
+    "recoveryTimeoutSecs": 30,
+    "halfOpenProbes": 1
+  },
+  "rateLimit": {
+    "enabled": false,
+    "requestsPerMinute": 60,
+    "burstCapacity": 10
+  },
+  "cache": {
+    "enabled": false,
+    "ttlSecs": 300,
+    "maxEntries": 1000,
+    "maxTemperature": 0.7
+  }
+}
