@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::circuit_breaker::{CircuitBreakerRegistry, CircuitStatus};
 use crate::key_rotation::normalize_keys;
+use crate::latency::LatencyTracker;
 
 #[cfg(feature = "serde_support")]
 use serde::{Deserialize, Serialize};
@@ -57,14 +58,52 @@ pub fn default_auth_style() -> String {
 pub struct ChainConfig {
     pub alias: String,
     pub members: Vec<String>,
+    /// Routing strategy inside the chain:
+    /// - `ordered` / `sequential` / `round_robin` (default): keep config order
+    /// - `fastest` / `latency`: sort available candidates by lowest EMA latency
+    /// - `priority`: order by explicit `weights` map (lower value = higher priority),
+    ///   ties broken by EMA latency then chain order
     #[cfg_attr(feature = "serde_support", serde(default = "default_chain_strategy"))]
     pub strategy: String,
+    /// In `priority` mode: member -> priority value (lower = tried first). Default 100.
     #[cfg_attr(feature = "serde_support", serde(default))]
     pub weights: HashMap<String, u32>,
+    /// Optional per-chain EMA alpha override (falls back to global latency config).
+    #[cfg_attr(feature = "serde_support", serde(default))]
+    pub alpha: Option<f64>,
 }
 
 pub fn default_chain_strategy() -> String {
-    "round_robin".to_string()
+    "ordered".to_string()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingStrategy {
+    Ordered,
+    Fastest,
+    Priority,
+}
+
+impl ChainConfig {
+    /// Normalizes strategy strings (backward compatible: `round_robin` maps to Ordered).
+    pub fn resolve_strategy(&self) -> RoutingStrategy {
+        match self.strategy.trim().to_lowercase().as_str() {
+            "fastest" | "latency" => RoutingStrategy::Fastest,
+            "priority" => RoutingStrategy::Priority,
+            // "", "ordered", "sequential", "round_robin", anything unknown -> safe default
+            _ => RoutingStrategy::Ordered,
+        }
+    }
+
+    /// Priority of a member in `priority` mode (lower = first). Defaults to 100.
+    pub fn member_priority(&self, member_id: &str) -> u32 {
+        self.weights.get(member_id).copied().unwrap_or(100)
+    }
+
+    /// Effective EMA alpha: per-chain override, else global config.
+    pub fn effective_alpha(&self, global_alpha: f64) -> f64 {
+        self.alpha.unwrap_or(global_alpha).clamp(0.01, 1.0)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,14 +118,17 @@ pub struct ModelResolver;
 impl ModelResolver {
     /// Resolves a requested model name into an ordered sequence of candidates.
     /// Handles:
-    /// 1. Fallback Chains (alias matches a chain definition)
+    /// 1. Fallback Chains (alias matches a chain definition) with strategy-aware ordering
     /// 2. Explicit provider notation (`provider/model`)
     /// 3. Direct model match or fallback to primary provider
+    ///
+    /// Open circuits are always demoted to the tail regardless of strategy.
     pub fn resolve_candidates(
         requested_model: &str,
         providers: &[ProviderConfig],
         chains: &[ChainConfig],
         circuit_registry: &CircuitBreakerRegistry,
+        latency: &LatencyTracker,
     ) -> Vec<ResolvedCandidate> {
         let trimmed = requested_model.trim();
         if trimmed.is_empty() {
@@ -108,8 +150,8 @@ impl ModelResolver {
                 }
             }
 
-            // Filter/order candidates according to Circuit Breakers:
-            // Closed and HalfOpen candidates come first, Open candidates are moved to the tail
+            // Partition by Circuit Breaker status:
+            // Closed/HalfOpen candidates first, Open candidates demoted to the tail.
             let mut active = Vec::new();
             let mut circuit_open = Vec::new();
 
@@ -119,6 +161,41 @@ impl ModelResolver {
                     circuit_open.push(cand);
                 } else {
                     active.push(cand);
+                }
+            }
+
+            // Strategy-aware ordering within the active candidates.
+            match chain.resolve_strategy() {
+                RoutingStrategy::Ordered => {
+                    // Keep config order as-is.
+                }
+                RoutingStrategy::Fastest => {
+                    // Stable sort: unmeasured candidates (samples < exploration_min)
+                    // get a fair exploratory slot first (in chain order) so they can
+                    // acquire real measurements; then measured candidates sorted by
+                    // ascending EMA latency. Stability preserves chain order on ties.
+                    active.sort_by_key(|cand| {
+                        let measured = latency.is_measured(&cand.provider.id);
+                        let ema = latency
+                            .get(&cand.provider.id)
+                            .map(|(ema, _)| ema)
+                            .unwrap_or(f64::INFINITY);
+                        // Unmeasured (false < true) get fair exploratory slots first,
+                        // then measured candidates by ascending EMA latency.
+                        (measured, (ema * 1000.0) as u64)
+                    });
+                }
+                RoutingStrategy::Priority => {
+                    // Sort by explicit priority (lower = first); ties broken by
+                    // EMA latency, then by original chain order (stable sort).
+                    active.sort_by_key(|cand| {
+                        let priority = chain.member_priority(&cand.member_id);
+                        let ema = latency
+                            .get(&cand.provider.id)
+                            .map(|(ema, _)| ema)
+                            .unwrap_or(f64::INFINITY);
+                        (priority, (ema * 1000.0) as u64)
+                    });
                 }
             }
 
@@ -154,6 +231,7 @@ impl ModelResolver {
 mod tests {
     use super::*;
     use crate::circuit_breaker::CircuitBreakerConfig;
+    use crate::latency::LatencyConfig;
 
     fn sample_providers() -> Vec<ProviderConfig> {
         vec![
@@ -195,8 +273,9 @@ mod tests {
                 "deepseek/deepseek-chat".to_string(),
                 "manus1/manus-1.6".to_string(),
             ],
-            strategy: "round_robin".to_string(),
+            strategy: "ordered".to_string(),
             weights: HashMap::new(),
+            alpha: None,
         }]
     }
 
@@ -221,12 +300,39 @@ mod tests {
     }
 
     #[test]
+    fn test_strategy_normalization_backward_compatible() {
+        let mut chain = sample_chains().remove(0);
+
+        chain.strategy = "round_robin".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Ordered);
+
+        chain.strategy = "sequential".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Ordered);
+
+        chain.strategy = "".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Ordered);
+
+        chain.strategy = "fastest".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Fastest);
+
+        chain.strategy = "latency".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Fastest);
+
+        chain.strategy = "priority".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Priority);
+
+        chain.strategy = "something-unknown".to_string();
+        assert_eq!(chain.resolve_strategy(), RoutingStrategy::Ordered);
+    }
+
+    #[test]
     fn test_resolve_direct_provider() {
         let providers = sample_providers();
         let chains = sample_chains();
         let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig::default());
+        let latency = LatencyTracker::new(LatencyConfig::default());
 
-        let candidates = ModelResolver::resolve_candidates("deepseek/deepseek-chat", &providers, &chains, &registry);
+        let candidates = ModelResolver::resolve_candidates("deepseek/deepseek-chat", &providers, &chains, &registry, &latency);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].provider.id, "deepseek");
         assert_eq!(candidates[0].target_model, "deepseek-chat");
@@ -237,8 +343,9 @@ mod tests {
         let providers = sample_providers();
         let chains = sample_chains();
         let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig::default());
+        let latency = LatencyTracker::new(LatencyConfig::default());
 
-        let candidates = ModelResolver::resolve_candidates("smart", &providers, &chains, &registry);
+        let candidates = ModelResolver::resolve_candidates("smart", &providers, &chains, &registry, &latency);
         assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].provider.id, "openai");
         assert_eq!(candidates[1].provider.id, "deepseek");
@@ -254,15 +361,186 @@ mod tests {
             recovery_timeout_secs: 60,
             half_open_probes: 1,
         });
+        let latency = LatencyTracker::new(LatencyConfig::default());
 
-        // Fail openai so its circuit opens
         registry.record_failure("openai");
         assert_eq!(registry.get_status("openai"), CircuitStatus::Open);
 
-        let candidates = ModelResolver::resolve_candidates("smart", &providers, &chains, &registry);
+        let candidates = ModelResolver::resolve_candidates("smart", &providers, &chains, &registry, &latency);
         assert_eq!(candidates.len(), 3);
         assert_eq!(candidates[0].provider.id, "deepseek");
         assert_eq!(candidates[1].provider.id, "manus1");
         assert_eq!(candidates[2].provider.id, "openai");
+    }
+
+    #[test]
+    fn test_fastest_strategy_prefers_lowest_ema_after_exploration() {
+        let providers = sample_providers();
+        let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig::default());
+
+        // All three providers fully measured
+        let tracker = LatencyTracker::new(LatencyConfig {
+            alpha: 0.3,
+            exploration_min_samples: 1,
+        });
+        tracker.record_success("openai", 500);
+        tracker.record_success("deepseek", 80);
+        tracker.record_success("manus1", 300);
+
+        let chains = vec![ChainConfig {
+            alias: "fast".to_string(),
+            members: vec![
+                "openai/gpt-4o".to_string(),
+                "deepseek/deepseek-chat".to_string(),
+                "manus1/manus-1.6".to_string(),
+            ],
+            strategy: "fastest".to_string(),
+            weights: HashMap::new(),
+            alpha: None,
+        }];
+
+        let candidates = ModelResolver::resolve_candidates("fast", &providers, &chains, &registry, &tracker);
+        assert_eq!(candidates.len(), 3);
+        // deepseek (80ms) first, then manus1 (300ms), then openai (500ms)
+        assert_eq!(candidates[0].provider.id, "deepseek");
+        assert_eq!(candidates[1].provider.id, "manus1");
+        assert_eq!(candidates[2].provider.id, "openai");
+    }
+
+    #[test]
+    fn test_fastest_strategy_gives_unmeasured_fair_exploration_first() {
+        let providers = sample_providers();
+        let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig::default());
+
+        // openai is measured and fast; deepseek/manus1 have NO samples
+        let tracker = LatencyTracker::new(LatencyConfig {
+            alpha: 0.3,
+            exploration_min_samples: 3,
+        });
+        tracker.record_success("openai", 50);
+        tracker.record_success("openai", 50);
+        tracker.record_success("openai", 50);
+
+        let chains = vec![ChainConfig {
+            alias: "fast".to_string(),
+            members: vec![
+                "openai/gpt-4o".to_string(),
+                "deepseek/deepseek-chat".to_string(),
+                "manus1/manus-1.6".to_string(),
+            ],
+            strategy: "fastest".to_string(),
+            weights: HashMap::new(),
+            alpha: None,
+        }];
+
+        let candidates = ModelResolver::resolve_candidates("fast", &providers, &chains, &registry, &tracker);
+        assert_eq!(candidates.len(), 3);
+        // Unmeasured candidates take fair exploratory slots first (chain order preserved)
+        assert_eq!(candidates[0].provider.id, "deepseek");
+        assert_eq!(candidates[1].provider.id, "manus1");
+        assert_eq!(candidates[2].provider.id, "openai");
+    }
+
+    #[test]
+    fn test_fastest_strategy_still_falls_back_when_fastest_fails_order() {
+        // The resolver only reorders; the chat loop still tries candidates in
+        // order on failure. This test asserts ordering remains deterministic
+        // when the measured fastest provider's circuit opens.
+        let providers = sample_providers();
+        let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig {
+            failure_threshold: 1,
+            recovery_timeout_secs: 60,
+            half_open_probes: 1,
+        });
+
+        let tracker = LatencyTracker::new(LatencyConfig {
+            alpha: 0.3,
+            exploration_min_samples: 1,
+        });
+        tracker.record_success("deepseek", 80);
+        tracker.record_success("openai", 500);
+        tracker.record_success("manus1", 300);
+
+        // deepseek is fastest, but its circuit is OPEN -> demoted to tail
+        registry.record_failure("deepseek");
+        assert_eq!(registry.get_status("deepseek"), CircuitStatus::Open);
+
+        let chains = vec![ChainConfig {
+            alias: "fast".to_string(),
+            members: vec![
+                "openai/gpt-4o".to_string(),
+                "deepseek/deepseek-chat".to_string(),
+                "manus1/manus-1.6".to_string(),
+            ],
+            strategy: "fastest".to_string(),
+            weights: HashMap::new(),
+            alpha: None,
+        }];
+
+        let candidates = ModelResolver::resolve_candidates("fast", &providers, &chains, &registry, &tracker);
+        assert_eq!(candidates.len(), 3);
+        // openai (500ms) first among active, manus1 (300ms) second, deepseek demoted
+        assert_eq!(candidates[0].provider.id, "manus1");
+        assert_eq!(candidates[1].provider.id, "openai");
+        assert_eq!(candidates[2].provider.id, "deepseek");
+    }
+
+    #[test]
+    fn test_priority_strategy_orders_by_weights_then_ema() {
+        let providers = sample_providers();
+        let registry = CircuitBreakerRegistry::new(CircuitBreakerConfig::default());
+
+        let tracker = LatencyTracker::new(LatencyConfig {
+            alpha: 0.3,
+            exploration_min_samples: 1,
+        });
+        tracker.record_success("openai", 100);
+        tracker.record_success("deepseek", 50);
+        tracker.record_success("manus1", 20);
+
+        let mut weights = HashMap::new();
+        weights.insert("openai/gpt-4o".to_string(), 1u32);
+        weights.insert("deepseek/deepseek-chat".to_string(), 2u32);
+        // manus1 unlisted -> default 100
+
+        let chains = vec![ChainConfig {
+            alias: "prio".to_string(),
+            members: vec![
+                "manus1/manus-1.6".to_string(),
+                "deepseek/deepseek-chat".to_string(),
+                "openai/gpt-4o".to_string(),
+            ],
+            strategy: "priority".to_string(),
+            weights,
+            alpha: None,
+        }];
+
+        let candidates = ModelResolver::resolve_candidates("prio", &providers, &chains, &registry, &tracker);
+        assert_eq!(candidates.len(), 3);
+        // Priority 1 (openai) first, priority 2 (deepseek) second, default 100 (manus1) last
+        assert_eq!(candidates[0].provider.id, "openai");
+        assert_eq!(candidates[1].provider.id, "deepseek");
+        assert_eq!(candidates[2].provider.id, "manus1");
+    }
+
+    #[test]
+    fn test_per_chain_alpha_override() {
+        let chain = ChainConfig {
+            alias: "t".to_string(),
+            members: vec![],
+            strategy: "ordered".to_string(),
+            weights: HashMap::new(),
+            alpha: Some(0.8),
+        };
+        assert!((chain.effective_alpha(0.3) - 0.8).abs() < 1e-9);
+
+        let chain_no_override = ChainConfig {
+            alias: "t".to_string(),
+            members: vec![],
+            strategy: "ordered".to_string(),
+            weights: HashMap::new(),
+            alpha: None,
+        };
+        assert!((chain_no_override.effective_alpha(0.3) - 0.3).abs() < 1e-9);
     }
 }

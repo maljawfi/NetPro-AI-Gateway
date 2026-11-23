@@ -9,6 +9,7 @@ use std::{
 pub mod cache;
 pub mod circuit_breaker;
 pub mod key_rotation;
+pub mod latency;
 pub mod rate_limiter;
 pub mod routing;
 pub mod telemetry;
@@ -38,6 +39,7 @@ pub use crate::circuit_breaker::{
 pub use crate::key_rotation::{
     mask_api_key, KeyRotationManager, KeyState, KeyStatusSnapshot, DEFAULT_KEY_COOLDOWN_SECS,
 };
+pub use crate::latency::{EmaSnapshot, LatencyConfig, LatencyTracker};
 pub use crate::rate_limiter::{RateLimitConfig, RateLimiter};
 pub use crate::routing::{ChainConfig, ModelResolver, ProviderConfig, ResolvedCandidate};
 pub use crate::telemetry::{RequestLogEntry, TelemetryRegistry, UsageSummary};
@@ -94,6 +96,8 @@ pub struct GatewayConfig {
     pub rate_limit: RateLimitConfig,
     #[serde(default)]
     pub cache: ResponseCacheConfig,
+    #[serde(default)]
+    pub latency: LatencyConfig,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -115,6 +119,7 @@ pub struct AppState {
     pub rate_limiter: Arc<RateLimiter>,
     pub response_cache: Arc<ResponseCache>,
     pub telemetry: Arc<TelemetryRegistry>,
+    pub latency_tracker: Arc<LatencyTracker>,
     pub client: reqwest::Client,
     pub port: u16,
 }
@@ -362,9 +367,26 @@ pub async fn clear_cache_handler(State(state): State<Arc<AppState>>) -> impl Int
 pub async fn get_telemetry_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let summary = state.telemetry.get_summary();
     let recent = state.telemetry.get_recent_requests(Some(100));
+    let latency_cfg = state.latency_tracker.get_config();
+    let latency_snapshots: Vec<Value> = state
+        .latency_tracker
+        .snapshots()
+        .into_iter()
+        .map(|(pid, snap)| json!({
+            "providerId": pid,
+            "emaLatencyMs": snap.ema_latency_ms,
+            "samples": snap.samples,
+            "lastLatencyMs": snap.last_latency_ms
+        }))
+        .collect();
     Json(json!({
         "summary": summary,
-        "recentRequests": recent
+        "recentRequests": recent,
+        "latencyTracking": {
+            "alpha": latency_cfg.alpha,
+            "explorationMinSamples": latency_cfg.exploration_min_samples,
+            "providers": latency_snapshots
+        }
     }))
 }
 
@@ -467,6 +489,7 @@ pub async fn reload_config_handler(State(state): State<Arc<AppState>>) -> Result
     state.circuit_registry.update_config(new_config.circuit_breaker.clone());
     state.rate_limiter.update_config(new_config.rate_limit.clone());
     state.response_cache.update_config(new_config.cache.clone());
+    state.latency_tracker.update_config(new_config.latency.clone());
 
     let provider_keys: Vec<(String, Vec<String>)> = new_config
         .providers
@@ -835,6 +858,7 @@ pub async fn chat_completions(
         &providers,
         &chains,
         &state.circuit_registry,
+        state.latency_tracker.as_ref(),
     );
 
     if candidates.is_empty() {
@@ -887,6 +911,11 @@ pub async fn chat_completions(
 
                     let elapsed = request_start.elapsed().as_millis() as u64;
                     let masked_key_str = mask_api_key(&active_key);
+                    let chain_alpha = chains
+                        .iter()
+                        .find(|c| c.alias == requested_model)
+                        .and_then(|c| c.alpha);
+                    state.latency_tracker.record_success_with_alpha(provider_id, elapsed, chain_alpha);
 
                     // If request is cacheable and successful (and not streaming), store response
                     if let Some(ref ckey) = cache_key {

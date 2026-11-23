@@ -39,7 +39,7 @@
         "deepseek/deepseek-chat",
         "openai/gpt-4o-mini"
       ],
-      "strategy": "round_robin",
+      "strategy": "ordered",
       "weights": {}
     },
     {
@@ -48,10 +48,29 @@
         "openai/gpt-4o",
         "manus1/manus-1.6"
       ],
-      "strategy": "round_robin",
-      "weights": {}
+      "strategy": "fastest",
+      "weights": {},
+      "alpha": 0.3
+    },
+    {
+      "alias": "priority-chain",
+      "members": [
+        "deepseek/deepseek-chat",
+        "openai/gpt-4o",
+        "manus1/manus-1.6"
+      ],
+      "strategy": "priority",
+      "weights": {
+        "deepseek/deepseek-chat": 1,
+        "openai/gpt-4o": 2,
+        "manus1/manus-1.6": 100
+      }
     }
   ],
+  "latency": {
+    "alpha": 0.3,
+    "explorationMinSamples": 3
+  },
   "hiddenModels": [],
   "auth": {
     "gatewayApiKey": "sk-gw-replace-me"

@@ -126,6 +126,16 @@ export default function Dashboard() {
       latencyMs: number;
       totalTokens: number;
     }>;
+    latencyTracking?: {
+      alpha: number;
+      explorationMinSamples: number;
+      providers: Array<{
+        providerId: string;
+        emaLatencyMs: number;
+        samples: number;
+        lastLatencyMs: number;
+      }>;
+    };
   } | null>(null);
   const [telemetrySupported, setTelemetrySupported] = useState<boolean | null>(null);
   const [resettingTelemetry, setResettingTelemetry] = useState(false);
@@ -1346,9 +1356,22 @@ export default function Dashboard() {
                       <div className="flex items-center justify-between border-b border-slate-800/80 pb-3">
                         <div className="flex items-center gap-2.5">
                           <span className="font-bold text-slate-100 text-base">{chain.alias}</span>
-                          <span className="text-xs px-2.5 py-0.5 rounded-full bg-indigo-950 text-indigo-300 border border-indigo-700/40 font-mono">
-                            استراتيجية: {chain.strategy || "round_robin"}
+                          <span
+                            className={`text-xs px-2.5 py-0.5 rounded-full border font-mono ${
+                              chain.strategy === "fastest" || chain.strategy === "latency"
+                                ? "bg-cyan-950 text-cyan-300 border-cyan-700/50"
+                                : chain.strategy === "priority"
+                                ? "bg-amber-950 text-amber-300 border-amber-700/50"
+                                : "bg-indigo-950 text-indigo-300 border-indigo-700/40"
+                            }`}
+                          >
+                            استراتيجية: {chain.strategy || "ordered"}
                           </span>
+                          {(chain.strategy === "fastest" || chain.strategy === "latency") && (
+                            <span className="text-[10px] text-slate-500 font-mono" title="تُرتّب العناصر ديناميكياً حسب أقل EMA Latency">
+                              (ترتيب حي حسب الأسرع)
+                            </span>
+                          )}
                         </div>
                         <span className="text-xs text-slate-400">عدد العناصر: {chain.members.length}</span>
                       </div>
@@ -1383,6 +1406,19 @@ export default function Dashboard() {
                                       (سيتم تخطيه تلقائياً والانتقال للتالي)
                                     </span>
                                   )}
+                                  {(() => {
+                                    const emaEntry = telemetry?.latencyTracking?.providers.find(
+                                      (p) => p.providerId === pid
+                                    );
+                                    return emaEntry ? (
+                                      <span
+                                        className="text-[11px] font-mono px-2 py-0.5 rounded-full bg-cyan-950/60 text-cyan-300 border border-cyan-700/40"
+                                        title={`EMA عبر ${emaEntry.samples} عينة`}
+                                      >
+                                        {emaEntry.emaLatencyMs.toFixed(0)}ms
+                                      </span>
+                                    ) : null;
+                                  })()}
                                   <span className={`flex items-center gap-1 text-[11px] px-2 py-0.5 rounded-full border ${badge.bg}`}>
                                     {badge.icon}
                                     {badge.label}
@@ -1479,6 +1515,62 @@ export default function Dashboard() {
                       </div>
                     </div>
                   </div>
+
+                  {/* EMA Latency Tracking Table (Rust engine only) */}
+                  {telemetry.latencyTracking && telemetry.latencyTracking.providers.length > 0 && (
+                    <div className="bg-slate-900/50 border border-slate-800 rounded-xl overflow-hidden">
+                      <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+                        <div>
+                          <h3 className="text-sm font-semibold text-slate-200 flex items-center gap-2">
+                            <Gauge className="h-4 w-4 text-cyan-400" />
+                            تتبع الكمون التناقصي (EMA Latency) لكل مزود
+                          </h3>
+                          <p className="text-[11px] text-slate-400 mt-0.5">
+                            يُستخدم في سلاسل استراتيجية <code className="text-cyan-300">fastest</code> — معامل التنعيم:{" "}
+                            <code className="text-amber-300">{telemetry.latencyTracking.alpha}</code>
+                          </p>
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-xs font-mono text-slate-300">
+                          <thead className="bg-slate-950 text-slate-400 text-left">
+                            <tr>
+                              <th className="px-4 py-2.5 font-medium">المزود</th>
+                              <th className="px-4 py-2.5 font-medium">EMA Latency</th>
+                              <th className="px-4 py-2.5 font-medium">العينات</th>
+                              <th className="px-4 py-2.5 font-medium">آخر زمن</th>
+                              <th className="px-4 py-2.5 font-medium">الحالة</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-800/60">
+                            {[...telemetry.latencyTracking.providers]
+                              .sort((a, b) => a.emaLatencyMs - b.emaLatencyMs)
+                              .map((p) => (
+                                <tr key={p.providerId} className="hover:bg-slate-800/20 transition">
+                                  <td className="px-4 py-2.5 font-medium text-slate-200">{p.providerId}</td>
+                                  <td className="px-4 py-2.5 text-cyan-400 font-bold">
+                                    {p.emaLatencyMs.toFixed(0)}ms
+                                  </td>
+                                  <td className="px-4 py-2.5 text-slate-400">{p.samples}</td>
+                                  <td className="px-4 py-2.5 text-slate-400">{p.lastLatencyMs}ms</td>
+                                  <td className="px-4 py-2.5">
+                                    {p.samples >= (telemetry.latencyTracking?.explorationMinSamples ?? 3) ? (
+                                      <span className="px-2 py-0.5 rounded bg-emerald-950/60 text-emerald-300 text-[10px] font-sans border border-emerald-600/40">
+                                        مقيس
+                                      </span>
+                                    ) : (
+                                      <span className="px-2 py-0.5 rounded bg-amber-950/60 text-amber-300 text-[10px] font-sans border border-amber-600/40">
+                                        استكشافي
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Recent Requests Table */}
                   <div className="bg-slate-900/50 border border-slate-800 rounded-xl overflow-hidden">

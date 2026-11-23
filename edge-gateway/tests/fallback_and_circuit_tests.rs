@@ -13,8 +13,8 @@ use axum::{
 };
 use edge_gateway::{
     build_app, AppState, AuthConfig, ChainConfig, CircuitBreakerConfig, CircuitBreakerRegistry,
-    CircuitStatus, GatewayConfig, KeyRotationManager, ProviderConfig, RateLimitConfig, RateLimiter,
-    ResponseCache, ResponseCacheConfig, SecurityConfig,
+    CircuitStatus, GatewayConfig, KeyRotationManager, LatencyConfig, LatencyTracker, ProviderConfig,
+    RateLimitConfig, RateLimiter, ResponseCache, ResponseCacheConfig, SecurityConfig,
 };
 use serde_json::{json, Value};
 use tokio::net::TcpListener;
@@ -30,6 +30,7 @@ struct MockServerState {
 #[derive(Clone)]
 enum MockResponseMode {
     Success { content: String },
+    DelayedSuccess { content: String, delay_ms: u64 },
     HttpStatus(StatusCode, String),
     FailOnKey { fail_key: String, fail_status: StatusCode },
     SseStream { chunks: Vec<String> },
@@ -59,6 +60,30 @@ async fn mock_chat_handler(
     let mode = state.response_mode.lock().await.clone();
 
     match mode {
+        MockResponseMode::DelayedSuccess { content, delay_ms } => {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            let model = body["model"].as_str().unwrap_or("mock-model");
+            let resp = json!({
+                "id": "chatcmpl-mock",
+                "object": "chat.completion",
+                "created": 1700000000,
+                "model": model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": content
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 10,
+                    "total_tokens": 20
+                }
+            });
+            (StatusCode::OK, Json(resp)).into_response()
+        }
         MockResponseMode::Success { content } => {
             let model = body["model"].as_str().unwrap_or("mock-model");
             let resp = json!({
@@ -233,6 +258,7 @@ impl TestGatewayFixture {
             circuit_breaker: cb_config.clone(),
             rate_limit: rate_limit_config.clone(),
             cache: cache_config.clone(),
+            latency: LatencyConfig::default(),
         };
 
         let circuit_registry = Arc::new(CircuitBreakerRegistry::new(cb_config));
@@ -243,6 +269,7 @@ impl TestGatewayFixture {
 
         let rate_limiter = Arc::new(RateLimiter::new(rate_limit_config));
         let response_cache = Arc::new(ResponseCache::new(cache_config));
+        let latency_tracker = Arc::new(LatencyTracker::new(LatencyConfig::default()));
 
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(10))
@@ -258,6 +285,8 @@ impl TestGatewayFixture {
             key_manager,
             rate_limiter,
             response_cache,
+            telemetry: Arc::new(edge_gateway::TelemetryRegistry::new(100)),
+            latency_tracker,
             client: http_client.clone(),
             port: gateway_addr.port(),
         });
@@ -332,6 +361,7 @@ async fn test_scenario_1_fallback_on_429_and_503() {
         members: vec!["p1/m1".into(), "p2/m2".into(), "p3/m3".into()],
         strategy: "round_robin".into(),
         weights: HashMap::new(),
+        alpha: None,
     };
 
     let fixture = TestGatewayFixture::new(
@@ -401,6 +431,7 @@ async fn test_scenario_2_no_fallback_on_client_error_400() {
         members: vec!["p1/m1".into(), "p2/m2".into()],
         strategy: "round_robin".into(),
         weights: HashMap::new(),
+        alpha: None,
     };
 
     let fixture = TestGatewayFixture::new(
@@ -463,6 +494,7 @@ async fn test_scenario_3_circuit_breaker_opens_and_skips_provider() {
         members: vec!["flaky/m1".into(), "backup/m2".into()],
         strategy: "round_robin".into(),
         weights: HashMap::new(),
+        alpha: None,
     };
 
     let cb_config = CircuitBreakerConfig {
@@ -818,6 +850,7 @@ async fn test_scenario_8_hot_config_reload_validate_before_swap() {
         circuit_breaker: cb_config,
         rate_limit: edge_gateway::RateLimitConfig::default(),
         cache: edge_gateway::ResponseCacheConfig::default(),
+        latency: edge_gateway::LatencyConfig::default(),
     };
     tokio::fs::write(
         &fixture.state.config_path,
@@ -905,4 +938,124 @@ async fn test_scenario_8_hot_config_reload_validate_before_swap() {
     assert_eq!(dup_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
     let dup_body: Value = dup_res.json().await.unwrap();
     assert_eq!(dup_body["error"]["code"], "config_duplicate_provider");
+}
+
+#[tokio::test]
+async fn test_scenario_9_fastest_chain_prefers_lowest_ema_latency() {
+    // mock_slow: 150ms delay; mock_fast: ~1ms delay
+    let mock_slow = MockUpstream::spawn(MockResponseMode::DelayedSuccess {
+        content: "slow answer".into(),
+        delay_ms: 150,
+    })
+    .await;
+    let mock_fast = MockUpstream::spawn(MockResponseMode::DelayedSuccess {
+        content: "fast answer".into(),
+        delay_ms: 1,
+    })
+    .await;
+
+    let p_slow = ProviderConfig {
+        id: "slow".into(),
+        name: "Slow".into(),
+        base_url: mock_slow.base_url(),
+        api_key: "k1".into(),
+        api_keys: vec![],
+        api_type: "openai".into(),
+        auth_style: "bearer".into(),
+    };
+    let p_fast = ProviderConfig {
+        id: "fast".into(),
+        name: "Fast".into(),
+        base_url: mock_fast.base_url(),
+        api_key: "k2".into(),
+        api_keys: vec![],
+        api_type: "openai".into(),
+        auth_style: "bearer".into(),
+    };
+
+    let chain = ChainConfig {
+        alias: "fastest-chain".into(),
+        members: vec!["slow/m1".into(), "fast/m2".into()],
+        strategy: "fastest".into(),
+        weights: HashMap::new(),
+        alpha: None,
+    };
+
+    let fixture = TestGatewayFixture::new(vec![p_slow, p_fast], vec![chain], CircuitBreakerConfig::default()).await;
+
+    // Exploration threshold = 1 sample for deterministic ordering in this test
+    fixture.state.latency_tracker.update_config(LatencyConfig {
+        alpha: 0.3,
+        exploration_min_samples: 1,
+    });
+
+    let make_req = || {
+        json!({
+            "model": "fastest-chain",
+            "messages": [{"role": "user", "content": "hi"}]
+        })
+    };
+
+    // Request 1: both unmeasured -> chain order (slow first)
+    let r1 = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&make_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(r1.headers().get("x-gateway-provider").unwrap(), "slow");
+    assert_eq!(mock_slow.requests(), 1);
+    assert_eq!(mock_fast.requests(), 0);
+
+    // Request 2: slow is measured now, fast still unmeasured -> fast explored
+    let r2 = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&make_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(r2.headers().get("x-gateway-provider").unwrap(), "fast");
+    assert_eq!(mock_fast.requests(), 1);
+
+    // Request 3: both measured; fast (~1ms) beats slow (~150ms) -> fast preferred
+    let r3 = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&make_req())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    assert_eq!(r3.headers().get("x-gateway-provider").unwrap(), "fast");
+    assert_eq!(mock_fast.requests(), 2);
+    // slow received only its exploratory request
+    assert_eq!(mock_slow.requests(), 1);
+
+    // EMA snapshots exposed via /api/telemetry
+    let tel = fixture
+        .client
+        .get(&fixture.url("/api/telemetry"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(tel.status(), StatusCode::OK);
+    let tel_body: Value = tel.json().await.unwrap();
+    let providers = tel_body["latencyTracking"]["providers"].as_array().unwrap();
+    let fast_ema = providers
+        .iter()
+        .find(|p| p["providerId"] == "fast")
+        .expect("fast provider should have an EMA snapshot");
+    assert!(fast_ema["samples"].as_u64().unwrap() >= 2);
+    let slow_ema = providers
+        .iter()
+        .find(|p| p["providerId"] == "slow")
+        .expect("slow provider should have an EMA snapshot");
+    assert!(
+        slow_ema["emaLatencyMs"].as_f64().unwrap() > fast_ema["emaLatencyMs"].as_f64().unwrap(),
+        "slow provider EMA should exceed fast provider EMA"
+    );
 }

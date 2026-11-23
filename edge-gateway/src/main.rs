@@ -7,8 +7,8 @@ use std::{
 };
 
 use edge_gateway::{
-    build_app, AppState, CircuitBreakerRegistry, GatewayConfig, KeyRotationManager, RateLimiter,
-    ResponseCache, DEFAULT_CONFIG_FILE, DEFAULT_GATEWAY_PORT, DEFAULT_KEY_COOLDOWN_SECS,
+    build_app, AppState, CircuitBreakerRegistry, GatewayConfig, KeyRotationManager, LatencyTracker,
+    RateLimiter, ResponseCache, DEFAULT_CONFIG_FILE, DEFAULT_GATEWAY_PORT, DEFAULT_KEY_COOLDOWN_SECS,
 };
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
@@ -57,10 +57,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         key_manager.register_or_update(&p.id, p.all_keys());
     }
 
-    // Rate Limiter & Response Cache & Telemetry setup
+    // Rate Limiter & Response Cache & Telemetry & EMA Latency Tracker setup
     let rate_limiter = Arc::new(RateLimiter::new(config.rate_limit.clone()));
     let response_cache = Arc::new(ResponseCache::new(config.cache.clone()));
     let telemetry = Arc::new(edge_gateway::TelemetryRegistry::new(100));
+    let latency_tracker = Arc::new(LatencyTracker::new(config.latency.clone()));
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(120))
@@ -76,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         rate_limiter,
         response_cache,
         telemetry,
+        latency_tracker,
         client,
         port,
     });
