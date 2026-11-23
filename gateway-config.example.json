@@ -73,7 +73,12 @@
   },
   "hiddenModels": [],
   "auth": {
-    "gatewayApiKey": "sk-gw-replace-me"
+    "enabled": false,
+    "gatewayApiKey": "sk-gw-replace-me",
+    "keys": [
+      "sk-gw-replace-secondary"
+    ],
+    "scope": "all"
   },
   "security": {
     "rateLimitPerMin": 120,

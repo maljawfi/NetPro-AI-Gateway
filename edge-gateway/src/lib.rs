@@ -56,6 +56,69 @@ pub const MANUS_MAX_POLL_ATTEMPTS: u32 = 300;
 pub struct AuthConfig {
     #[serde(default)]
     pub gateway_api_key: String,
+    /// Explicit switch. When `None`, automatically active if any keys exist (legacy).
+    /// When `Some(false)`, disabled even if keys are configured.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    /// List of allowed gateway keys/tokens (supports multi-key rotation).
+    #[serde(default)]
+    pub keys: Vec<String>,
+    /// Protected scope: "all" (default: /v1/* and /api/*), "v1" (only proxy API), "api" (only admin API).
+    #[serde(default = "default_auth_scope")]
+    pub scope: String,
+}
+
+fn default_auth_scope() -> String {
+    "all".to_string()
+}
+
+impl AuthConfig {
+    /// Returns true if authentication is active.
+    pub fn is_active(&self) -> bool {
+        match self.enabled {
+            Some(b) => b && !self.all_keys().is_empty(),
+            None => !self.all_keys().is_empty(),
+        }
+    }
+
+    /// Merges legacy `gateway_api_key` and new `keys` vector, trimmed and deduped.
+    pub fn all_keys(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let legacy = self.gateway_api_key.trim();
+        if !legacy.is_empty() {
+            out.push(legacy.to_string());
+        }
+        for k in &self.keys {
+            let t = k.trim();
+            if !t.is_empty() && !out.contains(&t.to_string()) {
+                out.push(t.to_string());
+            }
+        }
+        out
+    }
+
+    /// Determines if a path falls under the protected scope.
+    pub fn is_path_protected(&self, path: &str) -> bool {
+        match self.scope.trim().to_lowercase().as_str() {
+            "v1" => path.starts_with("/v1"),
+            "api" => path.starts_with("/api"),
+            _ => path.starts_with("/v1") || path.starts_with("/api"),
+        }
+    }
+}
+
+/// Constant-time string equality check to mitigate timing attacks.
+pub fn constant_time_eq(a: &str, b: &str) -> bool {
+    let a_bytes = a.as_bytes();
+    let b_bytes = b.as_bytes();
+    if a_bytes.len() != b_bytes.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a_bytes.iter().zip(b_bytes.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -245,7 +308,7 @@ pub async fn check_auth(
 ) -> Result<Response, Response> {
     let path = req.uri().path().to_string();
 
-    // Exempt paths
+    // 1. Unconditionally exempt paths
     if path == "/"
         || path == "/health"
         || path == "/api/info"
@@ -256,35 +319,67 @@ pub async fn check_auth(
         || path == "/api/circuit-breakers"
         || path == "/api/cache"
         || path == "/api/cache/clear"
+        || path == "/api/telemetry"
+        || path == "/api/telemetry/reset"
     {
         return Ok(next.run(req).await);
     }
 
-    let gw_key = state.get_gateway_key().await;
-    if gw_key.is_empty() {
+    let auth_cfg = {
+        let cfg = state.config.read().await;
+        cfg.auth.clone()
+    };
+
+    // 2. If auth is not active (disabled or no keys configured), pass freely
+    if !auth_cfg.is_active() {
         return Ok(next.run(req).await);
     }
 
-    let auth_header = req
+    // 3. If path is outside the configured protection scope, pass freely
+    if !auth_cfg.is_path_protected(&path) {
+        return Ok(next.run(req).await);
+    }
+
+    // 4. Extract incoming token from X-Gateway-Key or Authorization Bearer header
+    let token = req
         .headers()
-        .get(header::AUTHORIZATION)
+        .get("x-gateway-key")
+        .or_else(|| req.headers().get("X-Gateway-Key"))
         .and_then(|h| h.to_str().ok())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req.headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|h| h.to_str().ok())
+                .and_then(|auth_header| {
+                    let trimmed = auth_header.trim();
+                    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+                        Some(trimmed[7..].trim())
+                    } else if !trimmed.is_empty() {
+                        Some(trimmed)
+                    } else {
+                        None
+                    }
+                })
+        })
         .unwrap_or("");
 
-    let token = if let Some(stripped) = auth_header.strip_prefix("Bearer ") {
-        stripped.trim()
-    } else if let Some(stripped) = auth_header.strip_prefix("bearer ") {
-        stripped.trim()
-    } else {
-        auth_header.trim()
-    };
+    // 5. Validate against all active gateway keys using constant-time comparison
+    let is_valid = !token.is_empty()
+        && auth_cfg
+            .all_keys()
+            .iter()
+            .any(|configured_key| constant_time_eq(token, configured_key));
 
-    if token == gw_key {
+    if is_valid {
         Ok(next.run(req).await)
     } else {
         let err = json!({
             "error": {
-                "message": "Invalid gateway API key. Configure it in the admin UI or use 'anykey' if unset."
+                "message": "Invalid or missing gateway API key. Provide via 'Authorization: Bearer <key>' or 'X-Gateway-Key'.",
+                "type": "invalid_request_error",
+                "code": "invalid_api_key"
             }
         });
         Err((StatusCode::UNAUTHORIZED, Json(err)).into_response())
@@ -524,9 +619,13 @@ pub async fn list_chains(State(state): State<Arc<AppState>>) -> impl IntoRespons
 
 pub async fn get_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config.read().await;
-    let gw_key = cfg.auth.gateway_api_key.trim();
-    let key_set = !gw_key.is_empty();
-    let masked = if key_set { mask_api_key(gw_key) } else { "anykey".to_string() };
+    let auth_active = cfg.auth.is_active();
+    let primary_key = cfg.auth.all_keys().into_iter().next().unwrap_or_default();
+    let masked = if auth_active {
+        mask_api_key(&primary_key)
+    } else {
+        "anykey".to_string()
+    };
 
     let mut models_count = 0usize;
     for p in &cfg.providers {
@@ -539,9 +638,10 @@ pub async fn get_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 
     Json(json!({
         "baseUrl": format!("http://127.0.0.1:{}/v1", state.port),
-        "apiKeySet": key_set,
+        "apiKeySet": auth_active,
         "apiKeyMasked": masked,
-        "authEnabled": key_set,
+        "authEnabled": auth_active,
+        "authScope": cfg.auth.scope,
         "api": "openai-completions",
         "providersCount": cfg.providers.len(),
         "chainsCount": cfg.chains.len(),

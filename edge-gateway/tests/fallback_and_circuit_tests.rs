@@ -1059,3 +1059,105 @@ async fn test_scenario_9_fastest_chain_prefers_lowest_ema_latency() {
         "slow provider EMA should exceed fast provider EMA"
     );
 }
+
+#[tokio::test]
+async fn test_scenario_10_gateway_auth_bearer_and_x_gateway_key() {
+    let mock = MockUpstream::spawn(MockResponseMode::Success {
+        content: "Authorized response".into(),
+    })
+    .await;
+
+    let p = ProviderConfig {
+        id: "p_auth".into(),
+        name: "Auth Test Prov".into(),
+        base_url: mock.base_url(),
+        api_key: "k".into(),
+        api_keys: vec![],
+        api_type: "openai".into(),
+        auth_style: "bearer".into(),
+    };
+
+    // Configure Gateway Auth with multi-key support and explicit enabled: true
+    let auth_cfg = AuthConfig {
+        gateway_api_key: "primary-gw-key-111".to_string(),
+        enabled: Some(true),
+        keys: vec!["secondary-gw-key-222".to_string()],
+        scope: "all".to_string(),
+    };
+
+    let fixture = TestGatewayFixture::with_options(
+        vec![p],
+        vec![],
+        CircuitBreakerConfig::default(),
+        RateLimitConfig::default(),
+        ResponseCacheConfig::default(),
+    )
+    .await;
+
+    // Apply the auth config to fixture state
+    {
+        let mut cfg = fixture.state.config.write().await;
+        cfg.auth = auth_cfg;
+    }
+
+    let req_body = json!({
+        "model": "p_auth/m",
+        "messages": [{"role": "user", "content": "ping"}]
+    });
+
+    // 1. Request WITHOUT key -> must be rejected with 401
+    let r_no_key = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no_key.status(), StatusCode::UNAUTHORIZED);
+    let err_body: Value = r_no_key.json().await.unwrap();
+    assert_eq!(err_body["error"]["code"], "invalid_api_key");
+
+    // 2. Request WITH WRONG key -> must be rejected with 401
+    let r_wrong_key = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer invalid-key-xyz")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrong_key.status(), StatusCode::UNAUTHORIZED);
+
+    // 3. Request WITH PRIMARY key via Authorization: Bearer -> must succeed 200
+    let r_primary = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .header("Authorization", "Bearer primary-gw-key-111")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_primary.status(), StatusCode::OK);
+    let body_ok: Value = r_primary.json().await.unwrap();
+    assert_eq!(body_ok["choices"][0]["message"]["content"], "Authorized response");
+
+    // 4. Request WITH SECONDARY key via X-Gateway-Key header -> must succeed 200
+    let r_secondary = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .header("X-Gateway-Key", "secondary-gw-key-222")
+        .json(&req_body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_secondary.status(), StatusCode::OK);
+
+    // 5. Health endpoint is unconditionally exempt -> returns 200 without key
+    let r_health = fixture
+        .client
+        .get(&fixture.url("/health"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_health.status(), StatusCode::OK);
+}

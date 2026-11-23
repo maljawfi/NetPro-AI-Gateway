@@ -188,7 +188,27 @@ export default function Dashboard() {
     cacheStatus?: string;
   } | null>(null);
 
-  const [apiKey, setApiKey] = useState("sk-gw-strong-random-key");
+  const [apiKey, setApiKey] = useState("");
+
+  // Load persisted Gateway Auth Key from localStorage on client mount
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const savedKey = localStorage.getItem("netpro_gateway_key");
+      if (savedKey !== null) {
+        setApiKey(savedKey);
+      } else {
+        setApiKey("sk-gw-strong-random-key");
+      }
+    }
+  }, []);
+
+  // Sync Gateway Auth Key to localStorage on change
+  const handleApiKeyChange = (newKey: string) => {
+    setApiKey(newKey);
+    if (typeof window !== "undefined") {
+      localStorage.setItem("netpro_gateway_key", newKey);
+    }
+  };
 
   const showNotice = (type: "success" | "error" | "info", text: string) => {
     setActionNotice({ type, text });
@@ -674,7 +694,7 @@ export default function Dashboard() {
             <input
               type="password"
               value={apiKey}
-              onChange={(e) => setApiKey(e.target.value)}
+              onChange={(e) => handleApiKeyChange(e.target.value)}
               placeholder="مفتاح البوابة (Bearer Key)"
               className="bg-transparent border-none text-slate-200 outline-none text-xs w-44 font-mono placeholder:text-slate-600"
             />
