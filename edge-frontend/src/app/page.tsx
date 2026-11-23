@@ -129,6 +129,7 @@ export default function Dashboard() {
   } | null>(null);
   const [telemetrySupported, setTelemetrySupported] = useState<boolean | null>(null);
   const [resettingTelemetry, setResettingTelemetry] = useState(false);
+  const [reloadingConfig, setReloadingConfig] = useState(false);
   const [circuitConfig, setCircuitConfig] = useState<CircuitConfig>({
     failureThreshold: 5,
     recoveryTimeoutSecs: 30,
@@ -404,6 +405,41 @@ export default function Dashboard() {
     }
   };
 
+  const handleReloadConfig = async () => {
+    setReloadingConfig(true);
+    try {
+      const res = await fetch("/api/config/reload", {
+        method: "POST",
+        headers: {
+          Accept: "application/json",
+          Authorization: apiKey ? `Bearer ${apiKey}` : "",
+        },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        const warns = Array.isArray(data.warnings) && data.warnings.length > 0
+          ? ` (تحذيرات: ${data.warnings.join("، ")})`
+          : "";
+        showNotice(
+          "success",
+          `${data.message || "تمت إعادة تحميل الإعدادات بنجاح."} — مزودون: ${data.providersCount ?? "?"}، سلاسل: ${data.chainsCount ?? "?"}${warns}`
+        );
+        await fetchGatewayData();
+      } else if (res.status === 404) {
+        showNotice("info", "إعادة تحميل الإعدادات الحية غير مدعومة في محرك Python (يتطلب محرك Rust).");
+      } else {
+        showNotice(
+          "error",
+          `فشل التحقق من الإعدادات: ${data.error?.message || res.statusText} — الإعدادات النشطة لم تتغير.`
+        );
+      }
+    } catch (err: any) {
+      showNotice("error", `خطأ أثناء إعادة تحميل الإعدادات: ${err.message}`);
+    } finally {
+      setReloadingConfig(false);
+    }
+  };
+
   const handleResetTelemetry = async () => {
     if (!confirm("هل أنت متأكد من مسح سجل الطلبات وتصفير جميع إحصاءات الاستهلاك؟")) return;
     setResettingTelemetry(true);
@@ -657,6 +693,16 @@ export default function Dashboard() {
               </select>
             )}
           </div>
+
+          <button
+            onClick={handleReloadConfig}
+            disabled={reloadingConfig}
+            className="flex items-center gap-1.5 px-3 py-1.5 bg-indigo-950/60 hover:bg-indigo-900/70 active:scale-95 text-indigo-300 border border-indigo-700/50 rounded-lg text-xs font-medium transition disabled:opacity-50"
+            title="قراءة gateway-config.json والتحقق منه ثم تطبيقه فوراً دون إعادة تشغيل"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${reloadingConfig ? "animate-spin text-indigo-400" : ""}`} />
+            {reloadingConfig ? "جارٍ التحقق..." : "إعادة تحميل الإعدادات"}
+          </button>
 
           <button
             onClick={fetchGatewayData}

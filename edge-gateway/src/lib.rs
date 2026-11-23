@@ -373,6 +373,127 @@ pub async fn reset_telemetry_handler(State(state): State<Arc<AppState>>) -> impl
     Json(json!({ "ok": true, "message": "تم مسح سجل الطلبات وتصفير إحصاءات الاستهلاك بنجاح" }))
 }
 
+/// Hot reload handler: validates gateway-config.json BEFORE swapping any live state.
+/// On validation failure, returns a clear error and leaves active config untouched.
+/// On success, atomically swaps config in memory and re-syncs dependent subsystems
+/// (providers, chains, circuit breaker, key rotation, rate limiter, response cache).
+pub async fn reload_config_handler(State(state): State<Arc<AppState>>) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    // 1. Read + parse + validate the config file entirely before touching live state
+    let file_content = match tokio::fs::read_to_string(&state.config_path).await {
+        Ok(c) => c,
+        Err(e) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {
+                    "message": format!("تعذر قراءة ملف الإعدادات {:?}: {}", state.config_path, e),
+                    "type": "config_error",
+                    "code": "config_read_failed"
+                }})),
+            ));
+        }
+    };
+
+    let new_config: GatewayConfig = match serde_json::from_str(&file_content) {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {
+                    "message": format!("JSON تالف أو بنية إعدادات غير صالحة: {}", e),
+                    "type": "config_error",
+                    "code": "config_invalid_json"
+                }})),
+            ));
+        }
+    };
+
+    // 2. Validate semantics: provider ids must be unique & non-empty
+    let mut seen_ids = std::collections::HashSet::new();
+    let mut warnings: Vec<String> = Vec::new();
+    for p in &new_config.providers {
+        let pid = p.id.trim().to_string();
+        if pid.is_empty() {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {
+                    "message": format!("مزود باسم فارغ أو معرف فارغ: '{}'", p.name),
+                    "type": "config_error",
+                    "code": "config_invalid_provider"
+                }})),
+            ));
+        }
+        if !seen_ids.insert(pid.clone()) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({"error": {
+                    "message": format!("معرف مزود مكرر: '{}'", pid),
+                    "type": "config_error",
+                    "code": "config_duplicate_provider"
+                }})),
+            ));
+        }
+        if p.base_url.trim().is_empty() {
+            warnings.push(format!("المزود '{}' ليس له baseUrl سيتم تجاهله في التوجيه", pid));
+        }
+        if p.all_keys().is_empty() {
+            warnings.push(format!("المزود '{}' ليس له مفاتيح API مسجلة", pid));
+        }
+    }
+
+    // Validate chains: members must reference known providers
+    for chain in &new_config.chains {
+        if chain.members.is_empty() {
+            warnings.push(format!("السلسلة '{}' لا تحتوي على أي عناصر", chain.alias));
+        }
+        for member in &chain.members {
+            if let Some((pid, _)) = member.split_once('/') {
+                if !seen_ids.contains(pid) {
+                    warnings.push(format!(
+                        "السلسلة '{}' تشير لمزود غير معروف '{}'",
+                        chain.alias, pid
+                    ));
+                }
+            }
+        }
+    }
+
+    // 3. Validation passed — atomically swap live state under write lock (no downtime)
+    {
+        let mut live = state.config.write().await;
+        *live = new_config.clone();
+    }
+
+    // 4. Re-sync dependent subsystems with the new config
+    state.circuit_registry.update_config(new_config.circuit_breaker.clone());
+    state.rate_limiter.update_config(new_config.rate_limit.clone());
+    state.response_cache.update_config(new_config.cache.clone());
+
+    let provider_keys: Vec<(String, Vec<String>)> = new_config
+        .providers
+        .iter()
+        .map(|p| (p.id.clone(), p.all_keys()))
+        .collect();
+    state.key_manager.register_or_update_all(&provider_keys);
+
+    let providers_count = new_config.providers.len();
+    let chains_count = new_config.chains.len();
+    let hidden_count = new_config.hidden_models.len();
+
+    info!(
+        "Hot reloaded configuration: {} providers, {} chains, {} warnings",
+        providers_count, chains_count, warnings.len()
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "تمت إعادة تحميل الإعدادات وتطبيقها فورياً دون توقف الخدمة",
+        "providersCount": providers_count,
+        "chainsCount": chains_count,
+        "hiddenCount": hidden_count,
+        "warnings": warnings
+    })))
+}
+
 pub async fn list_chains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config.read().await;
     Json(json!({ "chains": cfg.chains }))
@@ -1300,6 +1421,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         // Telemetry & Usage Metrics
         .route("/api/telemetry", get(get_telemetry_handler))
         .route("/api/telemetry/reset", post(reset_telemetry_handler))
+        // Hot Config Reload (validate-before-swap)
+        .route("/api/config/reload", post(reload_config_handler))
         // Providers & Key rotation reset
         .route("/api/providers", get(list_providers).post(add_provider))
         .route("/api/providers/:id", delete(delete_provider))

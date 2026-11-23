@@ -204,6 +204,29 @@ impl KeyRotationManager {
         map.insert(provider_id.to_string(), pool);
     }
 
+    /// Re-syncs the key pools with a full provider list (used by hot config reload).
+    /// Adds/updates pools for listed providers and removes pools for providers that
+    /// are no longer present in the config.
+    pub fn register_or_update_all(&self, provider_ids_and_keys: &[(String, Vec<String>)]) {
+        let mut map = self.pools.write().unwrap();
+
+        let current_ids: std::collections::HashSet<String> =
+            provider_ids_and_keys.iter().map(|(id, _)| id.clone()).collect();
+
+        // Remove pools for providers no longer in config
+        map.retain(|pid, _| current_ids.contains(pid));
+
+        // Add or update pools for all listed providers
+        for (pid, keys) in provider_ids_and_keys {
+            let pool = ProviderKeyPool::new(
+                pid.clone(),
+                keys.clone(),
+                self.default_cooldown_secs,
+            );
+            map.insert(pid.clone(), pool);
+        }
+    }
+
     pub fn remove_provider(&self, provider_id: &str) {
         let mut map = self.pools.write().unwrap();
         map.remove(provider_id);

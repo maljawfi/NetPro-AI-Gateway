@@ -768,3 +768,141 @@ async fn test_scenario_7_response_caching_hit_and_miss() {
     assert_eq!(r3.headers().get("x-gateway-cache").unwrap(), "MISS");
     assert_eq!(mock.requests(), 2);
 }
+
+#[tokio::test]
+async fn test_scenario_8_hot_config_reload_validate_before_swap() {
+    let mock1 = MockUpstream::spawn(MockResponseMode::Success {
+        content: "Original provider".into(),
+    })
+    .await;
+
+    let mock2 = MockUpstream::spawn(MockResponseMode::Success {
+        content: "Reloaded provider!".into(),
+    })
+    .await;
+
+    let p1 = ProviderConfig {
+        id: "orig".into(),
+        name: "Original".into(),
+        base_url: mock1.base_url(),
+        api_key: "k1".into(),
+        api_keys: vec![],
+        api_type: "openai".into(),
+        auth_style: "bearer".into(),
+    };
+
+    let cb_config = CircuitBreakerConfig {
+        failure_threshold: 5,
+        recovery_timeout_secs: 30,
+        half_open_probes: 1,
+    };
+
+    let fixture = TestGatewayFixture::new(vec![p1], vec![], cb_config).await;
+
+    // Write a VALID new config file: swaps provider "orig" -> "reloaded" (mock2)
+    let new_cfg = GatewayConfig {
+        port: Some(fixture.gateway_addr.port()),
+        providers: vec![ProviderConfig {
+            id: "reloaded".into(),
+            name: "Reloaded".into(),
+            base_url: mock2.base_url(),
+            api_key: "k2".into(),
+            api_keys: vec![],
+            api_type: "openai".into(),
+            auth_style: "bearer".into(),
+        }],
+        chains: vec![],
+        hidden_models: vec![],
+        auth: edge_gateway::AuthConfig { gateway_api_key: "".into() },
+        security: edge_gateway::SecurityConfig::default(),
+        circuit_breaker: cb_config,
+        rate_limit: edge_gateway::RateLimitConfig::default(),
+        cache: edge_gateway::ResponseCacheConfig::default(),
+    };
+    tokio::fs::write(
+        &fixture.state.config_path,
+        serde_json::to_string_pretty(&new_cfg).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // Call POST /api/config/reload -> must succeed
+    let reload_res = fixture
+        .client
+        .post(&fixture.url("/api/config/reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reload_res.status(), StatusCode::OK);
+    let body: Value = reload_res.json().await.unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["providersCount"], 1);
+
+    // New config is live immediately: model "reloaded/m" routes to mock2
+    let chat = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&json!({ "model": "reloaded/m", "messages": [{"role": "user", "content": "hi"}] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), StatusCode::OK);
+    let chat_body: Value = chat.json().await.unwrap();
+    assert_eq!(chat_body["choices"][0]["message"]["content"], "Reloaded provider!");
+    assert_eq!(mock2.requests(), 1);
+    assert_eq!(mock1.requests(), 0);
+
+    // Now write an INVALID (broken JSON) config file
+    tokio::fs::write(&fixture.state.config_path, "{ this is not valid json !!!")
+        .await
+        .unwrap();
+
+    // Reload must be rejected with 422 and clear error
+    let bad_res = fixture
+        .client
+        .post(&fixture.url("/api/config/reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let bad_body: Value = bad_res.json().await.unwrap();
+    assert_eq!(bad_body["error"]["code"], "config_invalid_json");
+
+    // Old (reloaded) config must remain intact and still serving
+    let chat2 = fixture
+        .client
+        .post(&fixture.url("/v1/chat/completions"))
+        .json(&json!({ "model": "reloaded/m", "messages": [{"role": "user", "content": "hi"}] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat2.status(), StatusCode::OK);
+    let chat2_body: Value = chat2.json().await.unwrap();
+    assert_eq!(chat2_body["choices"][0]["message"]["content"], "Reloaded provider!");
+    assert_eq!(mock2.requests(), 2);
+
+    // Also verify a semantically invalid config (duplicate provider id) is rejected
+    let dup_cfg = json!({
+        "port": fixture.gateway_addr.port(),
+        "providers": [
+            {"id": "dup", "name": "A", "baseUrl": mock1.base_url(), "apiKey": "a", "apiType": "openai", "authStyle": "bearer"},
+            {"id": "dup", "name": "B", "baseUrl": mock2.base_url(), "apiKey": "b", "apiType": "openai", "authStyle": "bearer"}
+        ]
+    });
+    tokio::fs::write(
+        &fixture.state.config_path,
+        serde_json::to_string_pretty(&dup_cfg).unwrap(),
+    )
+    .await
+    .unwrap();
+
+    let dup_res = fixture
+        .client
+        .post(&fixture.url("/api/config/reload"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_res.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let dup_body: Value = dup_res.json().await.unwrap();
+    assert_eq!(dup_body["error"]["code"], "config_duplicate_provider");
+}
