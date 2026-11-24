@@ -56,7 +56,7 @@ pub struct CacheStats {
 struct CacheEntry {
     payload: Vec<u8>,
     content_type: String,
-    created_at: Instant,
+    _created_at: Instant,
     expires_at: Instant,
 }
 
@@ -173,7 +173,7 @@ impl ResponseCache {
             CacheEntry {
                 payload,
                 content_type: content_type.to_string(),
-                created_at: now,
+                _created_at: now,
                 expires_at,
             },
         );

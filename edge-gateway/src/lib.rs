@@ -1,6 +1,5 @@
 use std::{
     collections::HashMap,
-    net::SocketAddr,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -30,7 +29,7 @@ use tower_http::{
     cors::{AllowHeaders, AllowMethods, AllowOrigin, CorsLayer},
     trace::TraceLayer,
 };
-use tracing::{error, info, warn};
+use tracing::{info, warn};
 
 pub use crate::cache::{CacheStats, ResponseCache, ResponseCacheConfig};
 pub use crate::circuit_breaker::{
@@ -870,7 +869,7 @@ pub async fn chat_completions(
             .unwrap_or("global_client");
 
         if let Err(retry_after) = state.rate_limiter.check_allowed(client_key) {
-            let mut err_resp = Response::builder()
+            let err_resp = Response::builder()
                 .status(StatusCode::TOO_MANY_REQUESTS)
                 .header(header::RETRY_AFTER, retry_after.to_string())
                 .header(header::CONTENT_TYPE, "application/json")
@@ -987,7 +986,6 @@ pub async fn chat_completions(
 
         let total_keys = candidate.provider.all_keys().len().max(1);
         let mut key_attempts = 0usize;
-        let mut provider_succeeded = false;
 
         while key_attempts < total_keys {
             key_attempts += 1;
@@ -1007,7 +1005,6 @@ pub async fn chat_completions(
                 Ok(mut resp) => {
                     state.circuit_registry.record_success(provider_id);
                     record_provider_health(&state, provider_id, true).await;
-                    provider_succeeded = true;
 
                     let elapsed = request_start.elapsed().as_millis() as u64;
                     let masked_key_str = mask_api_key(&active_key);
@@ -1103,8 +1100,6 @@ pub async fn chat_completions(
                         state.key_manager.mark_key_failed(provider_id, key_idx);
                         continue;
                     } else if is_retryable_status(code) {
-                        state.circuit_registry.record_failure(provider_id);
-                        record_provider_health(&state, provider_id, false).await;
                         break;
                     } else {
                         let elapsed = request_start.elapsed().as_millis() as u64;
@@ -1126,10 +1121,9 @@ pub async fn chat_completions(
             }
         }
 
-        if !provider_succeeded {
-            state.circuit_registry.record_failure(provider_id);
-            record_provider_health(&state, provider_id, false).await;
-        }
+        // If all keys for this provider failed, record circuit failure
+        state.circuit_registry.record_failure(provider_id);
+        record_provider_health(&state, provider_id, false).await;
     }
 
     let elapsed = request_start.elapsed().as_millis() as u64;

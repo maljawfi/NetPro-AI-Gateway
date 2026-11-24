@@ -28,6 +28,7 @@ struct MockServerState {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)]
 enum MockResponseMode {
     Success { content: String },
     DelayedSuccess { content: String, delay_ms: u64 },
@@ -253,6 +254,7 @@ impl TestGatewayFixture {
             hidden_models: vec![],
             auth: AuthConfig {
                 gateway_api_key: "".to_string(),
+                ..Default::default()
             },
             security: SecurityConfig::default(),
             circuit_breaker: cb_config.clone(),
@@ -829,7 +831,7 @@ async fn test_scenario_8_hot_config_reload_validate_before_swap() {
         half_open_probes: 1,
     };
 
-    let fixture = TestGatewayFixture::new(vec![p1], vec![], cb_config).await;
+    let fixture = TestGatewayFixture::new(vec![p1], vec![], cb_config.clone()).await;
 
     // Write a VALID new config file: swaps provider "orig" -> "reloaded" (mock2)
     let new_cfg = GatewayConfig {
@@ -845,7 +847,7 @@ async fn test_scenario_8_hot_config_reload_validate_before_swap() {
         }],
         chains: vec![],
         hidden_models: vec![],
-        auth: edge_gateway::AuthConfig { gateway_api_key: "".into() },
+        auth: edge_gateway::AuthConfig { gateway_api_key: "".into(), ..Default::default() },
         security: edge_gateway::SecurityConfig::default(),
         circuit_breaker: cb_config,
         rate_limit: edge_gateway::RateLimitConfig::default(),
