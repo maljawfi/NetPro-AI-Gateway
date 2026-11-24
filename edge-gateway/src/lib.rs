@@ -46,6 +46,7 @@ pub use crate::telemetry::{RequestLogEntry, TelemetryRegistry, UsageSummary};
 pub const DEFAULT_CONFIG_FILE: &str = "../gateway-config.json";
 pub const MANUS_MODELS: &[&str] = &["manus-1.6", "manus-1.6-lite", "manus-1.6-max"];
 pub const DEFAULT_GATEWAY_PORT: u16 = 8787;
+pub const DEFAULT_FRONTEND_PORT: u16 = 3000;
 pub const MANUS_TASK_TIMEOUT_SECS: u64 = 600;
 pub const MANUS_POLL_INTERVAL_SECS: u64 = 2;
 pub const MANUS_MAX_POLL_ATTEMPTS: u32 = 300;
@@ -142,6 +143,8 @@ pub struct SecurityConfig {
 pub struct GatewayConfig {
     #[serde(default)]
     pub port: Option<u16>,
+    #[serde(default)]
+    pub frontend_port: Option<u16>,
     #[serde(default)]
     pub providers: Vec<ProviderConfig>,
     #[serde(default)]
@@ -388,6 +391,7 @@ pub async fn check_auth(
 pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config.read().await;
     let provider_ids: Vec<String> = cfg.providers.iter().map(|p| p.id.clone()).collect();
+    let frontend_port = cfg.frontend_port.unwrap_or(DEFAULT_FRONTEND_PORT);
     drop(cfg);
 
     let snapshots = state.circuit_registry.list_snapshots(&provider_ids);
@@ -398,6 +402,7 @@ pub async fn health_check(State(state): State<Arc<AppState>>) -> impl IntoRespon
         "status": if all_healthy { "ok" } else { "degraded" },
         "engine": "rust-edge",
         "port": state.port,
+        "frontendPort": frontend_port,
         "circuitBreakers": snapshots,
         "cache": cache_stats,
         "rateLimiterEnabled": state.rate_limiter.is_enabled(),
@@ -611,6 +616,115 @@ pub async fn reload_config_handler(State(state): State<Arc<AppState>>) -> Result
     })))
 }
 
+/// Validates and persists new gateway/frontend ports into gateway-config.json
+/// without touching any other configuration fields. Ports take effect on restart.
+pub async fn set_ports_handler(
+    State(state): State<Arc<AppState>>,
+    Json(payload): Json<Value>,
+) -> Result<impl IntoResponse, (StatusCode, Json<Value>)> {
+    // 1. Parse requested ports (accept camelCase and snake_case)
+    let gateway_port_raw = payload
+        .get("gatewayPort")
+        .or_else(|| payload.get("gateway_port"))
+        .and_then(|v| v.as_u64());
+    let frontend_port_raw = payload
+        .get("frontendPort")
+        .or_else(|| payload.get("frontend_port"))
+        .and_then(|v| v.as_u64());
+
+    let parse_port = |v: u64| -> Result<u16, (StatusCode, Json<Value>)> {
+        if v < 1024 || v > 65535 {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({
+                    "error": {
+                        "message": format!("المنفذ {} خارج النطاق المسموح (1024..=65535)", v),
+                        "type": "invalid_request_error",
+                        "code": "invalid_port_range"
+                    }
+                })),
+            ));
+        }
+        Ok(v as u16)
+    };
+
+    let new_gateway_port = match gateway_port_raw {
+        Some(v) => parse_port(v)?,
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {
+                    "message": "حقل gatewayPort مطلوب",
+                    "type": "invalid_request_error",
+                    "code": "missing_field"
+                }})),
+            ))
+        }
+    };
+
+    let new_frontend_port = match frontend_port_raw {
+        Some(v) => parse_port(v)?,
+        None => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": {
+                    "message": "حقل frontendPort مطلوب",
+                    "type": "invalid_request_error",
+                    "code": "missing_field"
+                }})),
+            ))
+        }
+    };
+
+    // 2. Reject identical ports to avoid collisions
+    if new_gateway_port == new_frontend_port {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({"error": {
+                "message": format!("لا يمكن تطابق منفذي المحرك والواجهة على نفس القيمة ({})", new_gateway_port),
+                "type": "invalid_request_error",
+                "code": "ports_identical"
+            }})),
+        ));
+    }
+
+    // 3. Persist into gateway-config.json under a write lock (atomic save,
+    //    all other fields untouched)
+    let (current_gateway_port, current_frontend_port) = {
+        let mut cfg = state.config.write().await;
+        cfg.port = Some(new_gateway_port);
+        cfg.frontend_port = Some(new_frontend_port);
+        (new_gateway_port, new_frontend_port)
+    };
+
+    if let Err(e) = state.save_config().await {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": {
+                "message": format!("فشل حفظ الإعدادات: {}", e),
+                "type": "internal_error",
+                "code": "config_save_failed"
+            }})),
+        ));
+    }
+
+    info!(
+        "Ports updated: gateway {} -> {}, frontend {} -> {} (restart required)",
+        state.port, current_gateway_port, DEFAULT_FRONTEND_PORT, current_frontend_port
+    );
+
+    Ok(Json(json!({
+        "ok": true,
+        "message": "تم حفظ المنافذ الجديدة بنجاح. يتطلب تطبيقها إعادة تشغيل المنظومة عبر restart-stack.bat",
+        "gatewayPort": current_gateway_port,
+        "frontendPort": current_frontend_port,
+        "previousGatewayPort": state.port,
+        "restartRequired": true,
+        "newGatewayUrl": format!("http://127.0.0.1:{}", current_gateway_port),
+        "newFrontendUrl": format!("http://localhost:{}", current_frontend_port)
+    })))
+}
+
 pub async fn list_chains(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let cfg = state.config.read().await;
     Json(json!({ "chains": cfg.chains }))
@@ -625,6 +739,7 @@ pub async fn get_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     } else {
         "anykey".to_string()
     };
+    let frontend_port = cfg.frontend_port.unwrap_or(DEFAULT_FRONTEND_PORT);
 
     let mut models_count = 0usize;
     for p in &cfg.providers {
@@ -641,6 +756,9 @@ pub async fn get_info(State(state): State<Arc<AppState>>) -> impl IntoResponse {
         "apiKeyMasked": masked,
         "authEnabled": auth_active,
         "authScope": cfg.auth.scope,
+        "gatewayPort": state.port,
+        "frontendPort": frontend_port,
+        "frontendUrl": format!("http://localhost:{}", frontend_port),
         "api": "openai-completions",
         "providersCount": cfg.providers.len(),
         "chainsCount": cfg.chains.len(),
@@ -1546,6 +1664,8 @@ pub fn build_app(state: Arc<AppState>) -> Router {
         .route("/api/telemetry/reset", post(reset_telemetry_handler))
         // Hot Config Reload (validate-before-swap)
         .route("/api/config/reload", post(reload_config_handler))
+        // Port configuration (takes effect on restart)
+        .route("/api/config/ports", post(set_ports_handler))
         // Providers & Key rotation reset
         .route("/api/providers", get(list_providers).post(add_provider))
         .route("/api/providers/:id", delete(delete_provider))

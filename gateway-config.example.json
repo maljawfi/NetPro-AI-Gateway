@@ -1,5 +1,6 @@
 {
   "port": 8787,
+  "frontendPort": 3000,
   "providers": [
     {
       "id": "openai",

@@ -8,7 +8,8 @@ use std::{
 
 use edge_gateway::{
     build_app, AppState, CircuitBreakerRegistry, GatewayConfig, KeyRotationManager, LatencyTracker,
-    RateLimiter, ResponseCache, DEFAULT_CONFIG_FILE, DEFAULT_GATEWAY_PORT, DEFAULT_KEY_COOLDOWN_SECS,
+    RateLimiter, ResponseCache, DEFAULT_CONFIG_FILE, DEFAULT_FRONTEND_PORT, DEFAULT_GATEWAY_PORT,
+    DEFAULT_KEY_COOLDOWN_SECS,
 };
 use tokio::sync::{Mutex, RwLock};
 use tracing::info;
@@ -43,11 +44,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         GatewayConfig::default()
     };
 
+    // Unified port priority: env GATEWAY_PORT/PORT -> config.port -> default 8787
     let port: u16 = std::env::var("GATEWAY_PORT")
+        .or_else(|_| std::env::var("PORT"))
         .ok()
         .and_then(|p| p.parse().ok())
         .or(config.port)
         .unwrap_or(DEFAULT_GATEWAY_PORT);
+
+    let frontend_port: u16 = config.frontend_port.unwrap_or(DEFAULT_FRONTEND_PORT);
 
     let circuit_registry = Arc::new(CircuitBreakerRegistry::new(config.circuit_breaker.clone()));
 
@@ -92,6 +97,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("   Health check: http://{}/health", addr);
     info!("   Circuit Breakers: http://{}/api/circuit", addr);
     info!("   Cache Stats:      http://{}/api/cache", addr);
+    info!("   Frontend (expected): http://localhost:{}", frontend_port);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;

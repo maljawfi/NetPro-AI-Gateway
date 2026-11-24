@@ -249,6 +249,7 @@ impl TestGatewayFixture {
 
         let cfg = GatewayConfig {
             port: Some(gateway_addr.port()),
+            frontend_port: None,
             providers: providers.clone(),
             chains,
             hidden_models: vec![],
@@ -836,6 +837,7 @@ async fn test_scenario_8_hot_config_reload_validate_before_swap() {
     // Write a VALID new config file: swaps provider "orig" -> "reloaded" (mock2)
     let new_cfg = GatewayConfig {
         port: Some(fixture.gateway_addr.port()),
+        frontend_port: None,
         providers: vec![ProviderConfig {
             id: "reloaded".into(),
             name: "Reloaded".into(),
@@ -1162,4 +1164,109 @@ async fn test_scenario_10_gateway_auth_bearer_and_x_gateway_key() {
         .await
         .unwrap();
     assert_eq!(r_health.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn test_scenario_11_port_configuration_validation_and_persistence() {
+    let mock = MockUpstream::spawn(MockResponseMode::Success {
+        content: "OK".into(),
+    })
+    .await;
+
+    let p = ProviderConfig {
+        id: "p_ports".into(),
+        name: "Ports Test".into(),
+        base_url: mock.base_url(),
+        api_key: "k".into(),
+        api_keys: vec![],
+        api_type: "openai".into(),
+        auth_style: "bearer".into(),
+    };
+
+    let fixture = TestGatewayFixture::new(vec![p], vec![], CircuitBreakerConfig::default()).await;
+
+    // 1. Reject out-of-range port (below 1024)
+    let r_low = fixture
+        .client
+        .post(&fixture.url("/api/config/ports"))
+        .json(&json!({ "gatewayPort": 80, "frontendPort": 3000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_low.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_low: Value = r_low.json().await.unwrap();
+    assert_eq!(err_low["error"]["code"], "invalid_port_range");
+
+    // 2. Reject out-of-range port (above 65535)
+    let r_high = fixture
+        .client
+        .post(&fixture.url("/api/config/ports"))
+        .json(&json!({ "gatewayPort": 70000, "frontendPort": 3000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_high.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_high: Value = r_high.json().await.unwrap();
+    assert_eq!(err_high["error"]["code"], "invalid_port_range");
+
+    // 3. Reject identical ports
+    let r_same = fixture
+        .client
+        .post(&fixture.url("/api/config/ports"))
+        .json(&json!({ "gatewayPort": 5000, "frontendPort": 5000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_same.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let err_same: Value = r_same.json().await.unwrap();
+    assert_eq!(err_same["error"]["code"], "ports_identical");
+
+    // 4. Reject missing frontendPort
+    let r_missing = fixture
+        .client
+        .post(&fixture.url("/api/config/ports"))
+        .json(&json!({ "gatewayPort": 9000 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_missing.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Valid ports: persist into config and confirm response
+    let r_ok = fixture
+        .client
+        .post(&fixture.url("/api/config/ports"))
+        .json(&json!({ "gatewayPort": 9000, "frontendPort": 3100 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    let ok_body: Value = r_ok.json().await.unwrap();
+    assert_eq!(ok_body["ok"], true);
+    assert_eq!(ok_body["gatewayPort"], 9000);
+    assert_eq!(ok_body["frontendPort"], 3100);
+    assert_eq!(ok_body["restartRequired"], true);
+    assert_eq!(ok_body["newGatewayUrl"], "http://127.0.0.1:9000");
+    assert_eq!(ok_body["newFrontendUrl"], "http://localhost:3100");
+
+    // 6. Verify the ports persisted into gateway-config.json (file contents)
+    let saved: Value =
+        serde_json::from_str(&tokio::fs::read_to_string(&fixture.state.config_path).await.unwrap()).unwrap();
+    assert_eq!(saved["port"], 9000);
+    assert_eq!(saved["frontendPort"], 3100);
+
+    // 7. Verify other configuration fields were preserved (provider intact)
+    assert_eq!(saved["providers"][0]["id"], "p_ports");
+    assert_eq!(saved["providers"][0]["apiKey"], "k");
+
+    // 8. GET /api/info reflects the persisted frontendPort
+    let info = fixture
+        .client
+        .get(&fixture.url("/api/info"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(info.status(), StatusCode::OK);
+    let info_body: Value = info.json().await.unwrap();
+    assert_eq!(info_body["frontendPort"], 3100);
+    assert_eq!(info_body["gatewayPort"], fixture.gateway_addr.port());
 }

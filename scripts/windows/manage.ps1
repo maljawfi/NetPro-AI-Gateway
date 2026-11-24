@@ -28,6 +28,23 @@ $LogsDir = Join-Path $RootPath "logs"
 $RunDir = Join-Path $RootPath ".run"
 $RustPath = Join-Path $RootPath "edge-gateway"
 $FrontendPath = Join-Path $RootPath "edge-frontend"
+$ConfigFile = Join-Path $RootPath "gateway-config.json"
+
+# Unified ports source: gateway-config.json (port / frontendPort) with 8787 / 3000 fallbacks.
+# Explicit CLI parameters (-GatewayPort / -FrontendPort) still take priority when provided.
+$ConfigGatewayPort = 8787
+$ConfigFrontendPort = 3000
+if (Test-Path $ConfigFile) {
+    try {
+        $cfgJson = Get-Content $ConfigFile -Raw -ErrorAction SilentlyContinue | ConvertFrom-Json
+        if ($cfgJson.port) { $ConfigGatewayPort = [int]$cfgJson.port }
+        if ($cfgJson.frontendPort) { $ConfigFrontendPort = [int]$cfgJson.frontendPort }
+    } catch {
+        Write-Host "[!] Could not parse gateway-config.json; using default ports 8787 / 3000." -ForegroundColor Yellow
+    }
+}
+if (-not $PSBoundParameters.ContainsKey("GatewayPort")) { $GatewayPort = $ConfigGatewayPort }
+if (-not $PSBoundParameters.ContainsKey("FrontendPort")) { $FrontendPort = $ConfigFrontendPort }
 
 if (-not (Test-Path $LogsDir)) { New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null }
 if (-not (Test-Path $RunDir)) { New-Item -ItemType Directory -Path $RunDir -Force | Out-Null }
@@ -189,7 +206,7 @@ function Start-FrontendService {
 
     $psi = New-Object System.Diagnostics.ProcessStartInfo
     $psi.FileName = "cmd.exe"
-    $psi.Arguments = "/c npm run $scriptCommand"
+    $psi.Arguments = "/c npx next $scriptCommand -p $FrontendPort"
     $psi.WorkingDirectory = $FrontendPath
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true

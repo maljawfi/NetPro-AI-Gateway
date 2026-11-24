@@ -24,6 +24,7 @@ import {
   KeyRound,
   Database,
   Gauge,
+  Server,
 } from "lucide-react";
 
 interface KeySnapshot {
@@ -140,6 +141,8 @@ export default function Dashboard() {
   const [telemetrySupported, setTelemetrySupported] = useState<boolean | null>(null);
   const [resettingTelemetry, setResettingTelemetry] = useState(false);
   const [reloadingConfig, setReloadingConfig] = useState(false);
+  const [portsForm, setPortsForm] = useState({ gatewayPort: "8787", frontendPort: "3000" });
+  const [savingPorts, setSavingPorts] = useState(false);
   const [circuitConfig, setCircuitConfig] = useState<CircuitConfig>({
     failureThreshold: 5,
     recoveryTimeoutSecs: 30,
@@ -230,6 +233,11 @@ export default function Dashboard() {
         if (infoRes.ok) {
           const infoData = await infoRes.json();
           setInfo(infoData);
+          // Sync ports form with current active values
+          setPortsForm({
+            gatewayPort: String(infoData.gatewayPort ?? infoData.port ?? 8787),
+            frontendPort: String(infoData.frontendPort ?? 3000),
+          });
         }
       } catch (err) {
         console.warn("Failed fetching /api/info:", err);
@@ -467,6 +475,51 @@ export default function Dashboard() {
       showNotice("error", `خطأ أثناء إعادة تحميل الإعدادات: ${err.message}`);
     } finally {
       setReloadingConfig(false);
+    }
+  };
+
+  const handleSavePorts = async () => {
+    const gwPort = Number(portsForm.gatewayPort);
+    const fePort = Number(portsForm.frontendPort);
+
+    if (!Number.isInteger(gwPort) || !Number.isInteger(fePort)) {
+      showNotice("error", "يرجى إدخال أرقام منافذ صحيحة.");
+      return;
+    }
+    if (gwPort < 1024 || gwPort > 65535 || fePort < 1024 || fePort > 65535) {
+      showNotice("error", "المنافذ يجب أن تكون ضمن النطاق 1024..=65535.");
+      return;
+    }
+    if (gwPort === fePort) {
+      showNotice("error", "لا يمكن تطابق منفذ المحرك ومنفذ الواجهة على نفس القيمة.");
+      return;
+    }
+
+    setSavingPorts(true);
+    try {
+      const res = await fetch("/api/config/ports", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          Authorization: apiKey ? `Bearer ${apiKey}` : "",
+        },
+        body: JSON.stringify({ gatewayPort: gwPort, frontendPort: fePort }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        showNotice(
+          "success",
+          `${data.message} — المحرك: ${data.gatewayPort}، الواجهة: ${data.frontendPort}`
+        );
+        await fetchGatewayData();
+      } else {
+        showNotice("error", `فشل حفظ المنافذ: ${data.error?.message || res.statusText}`);
+      }
+    } catch (err: any) {
+      showNotice("error", `خطأ أثناء حفظ المنافذ: ${err.message}`);
+    } finally {
+      setSavingPorts(false);
     }
   };
 
@@ -1052,6 +1105,60 @@ export default function Dashboard() {
                   </div>
                   <div>
                     <span className="text-indigo-400 font-bold">Key Rotation:</span> مفعّل تلقائياً عبر Round-Robin مع تحويل عند 429/401
+                  </div>
+                </div>
+              </div>
+
+              {/* Ports Configuration Card */}
+              <div className="bg-slate-900/50 border border-slate-800 rounded-xl p-5">
+                <div className="flex items-center justify-between border-b border-slate-800/80 pb-3 mb-4">
+                  <h3 className="text-base font-semibold text-slate-200 flex items-center gap-2">
+                    <Server className="h-4 w-4 text-cyan-400" />
+                    إعدادات منافذ التشغيل (Gateway Port / Frontend Port)
+                  </h3>
+                  <span className="text-[11px] text-slate-400 font-mono">
+                    الحالي: محرك {info?.gatewayPort ?? info?.port ?? 8787} • واجهة {info?.frontendPort ?? 3000}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-sm">
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">منفذ محرك البوابة (Gateway Port)</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={portsForm.gatewayPort}
+                      onChange={(e) => setPortsForm({ ...portsForm, gatewayPort: e.target.value })}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 outline-none focus:border-cyan-500 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-slate-400 mb-1">منفذ لوحة التحكم (Frontend Port)</label>
+                    <input
+                      type="number"
+                      min={1024}
+                      max={65535}
+                      value={portsForm.frontendPort}
+                      onChange={(e) => setPortsForm({ ...portsForm, frontendPort: e.target.value })}
+                      className="w-full bg-slate-950 border border-slate-800 rounded-lg px-3 py-2 text-slate-200 outline-none focus:border-cyan-500 text-xs font-mono"
+                    />
+                  </div>
+
+                  <div className="md:col-span-2 pt-1">
+                    <button
+                      onClick={handleSavePorts}
+                      disabled={savingPorts}
+                      className="flex items-center gap-2 px-5 py-2 bg-cyan-600 hover:bg-cyan-500 text-white font-medium rounded-lg text-xs transition disabled:opacity-50"
+                    >
+                      <Server className={`h-3.5 w-3.5 ${savingPorts ? "animate-pulse" : ""}`} />
+                      {savingPorts ? "جارٍ الحفظ..." : "حفظ المنافذ (يتطلب إعادة تشغيل)"}
+                    </button>
+                    <p className="text-[11px] text-slate-500 mt-2">
+                      بعد الحفظ، طبّق المنافذ الجديدة عبر <code className="text-slate-400">restart-stack.bat</code>.
+                      النطاق المسموح: 1024..=65535 ولا يمكن تطابق المنفذين.
+                    </p>
                   </div>
                 </div>
               </div>
