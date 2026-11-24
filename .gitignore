@@ -26,6 +26,10 @@ edge-frontend/build/
 gateway-config.json
 *.gateway-config.*.tmp
 
+# Test reports
+parity-report*.json
+target/test_cfg_*.json
+
 # Backups
 backups/
 

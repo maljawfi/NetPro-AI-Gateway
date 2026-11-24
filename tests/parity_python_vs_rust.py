@@ -596,13 +596,19 @@ class ParityTestSuite:
 # =====================================================================
 def main() -> None:
     parser = argparse.ArgumentParser(description="NetPro AI Gateway - Python vs Rust Parity Suite")
-    parser.add_argument("--py-url", default=DEFAULT_PY_URL, help=f"عنوان بوابة Python (افتراضي: {DEFAULT_PY_URL})")
-    parser.add_argument("--rust-url", default=DEFAULT_RUST_URL, help=f"عنوان بوابة Rust (افتراضي: {DEFAULT_RUST_URL})")
+    parser.add_argument("--py-url", default=None, help=f"عنوان بوابة Python (افتراضي: {DEFAULT_PY_URL})")
+    parser.add_argument("--rust-url", default=None, help=f"عنوان بوابة Rust (افتراضي: {DEFAULT_RUST_URL})")
+    parser.add_argument("--python-port", type=int, default=None, help="رقم منفذ بوابة Python (يبني http://127.0.0.1:<port>)")
+    parser.add_argument("--rust-port", type=int, default=None, help="رقم منفذ بوابة Rust (يبني http://127.0.0.1:<port>)")
     parser.add_argument("--auth-key", default=DEFAULT_AUTH_KEY, help="مفتاح البوابة للتوثيق (Bearer)")
     parser.add_argument("--report", default=None, help="مسار ملف حفظ تقرير JSON (مثال: parity-report.json)")
     parser.add_argument("--mock-only", action="store_true", help="تشغيل فحص التحقق الذاتي الداخلي فقط باستخدام Mock Upstream")
     parser.add_argument("--skip-chat", action="store_true", help="تخطي اختبارات المحادثة الحية والاكتفاء بالـ APIs الإدارية والموديلات")
     args = parser.parse_args()
+
+    # دعم وسائط المنافذ الصريحة (--python-port و --rust-port) مع الحفاظ على --py-url و --rust-url
+    py_url = args.py_url or (f"http://127.0.0.1:{args.python_port}" if args.python_port else DEFAULT_PY_URL)
+    rust_url = args.rust_url or (f"http://127.0.0.1:{args.rust_port}" if args.rust_port else DEFAULT_RUST_URL)
 
     # فحص تواجد خادم وهمي أو تشغيله
     mock_server = None
@@ -614,24 +620,24 @@ def main() -> None:
 
     try:
         # فحص إمكانية الوصول للبوابتين
-        py_alive = check_gateway_alive(args.py_url)
-        rust_alive = check_gateway_alive(args.rust_url)
+        py_alive = check_gateway_alive(py_url)
+        rust_alive = check_gateway_alive(rust_url)
 
         if not py_alive and not rust_alive:
             print("\n❌ تعذر الاتصال بكلا البوابتين!")
-            print(f"   - Python ({args.py_url}): غير متصل")
-            print(f"   - Rust   ({args.rust_url}): غير متصل")
+            print(f"   - Python ({py_url}): غير متصل")
+            print(f"   - Rust   ({rust_url}): غير متصل")
             print("\n💡 تأكد من تشغيل إحدى البوابتين أو كلتيهما:")
-            print("   - لتشغيل Python: python ai-gateway.py --port 8787")
-            print("   - لتشغيل Rust:   cd edge-gateway && cargo run (أو ضبط منفذ 8788)")
+            print("   - لتشغيل Python: python ai-gateway.py --port 8788")
+            print("   - لتشغيل Rust:   cd edge-gateway && cargo run (أو ضبط منفذ 8787)")
             sys.exit(1)
 
         if not py_alive:
-            print(f"\n⚠️ تنبيه: بوابة Python على ({args.py_url}) لا تستجيب. سيتم رصد حالة عدم الاتصال.")
+            print(f"\n⚠️ تنبيه: بوابة Python على ({py_url}) لا تستجيب. سيتم رصد حالة عدم الاتصال.")
         if not rust_alive:
-            print(f"\n⚠️ تنبيه: بوابة Rust على ({args.rust_url}) لا تستجيب. سيتم رصد حالة عدم الاتصال.")
+            print(f"\n⚠️ تنبيه: بوابة Rust على ({rust_url}) لا تستجيب. سيتم رصد حالة عدم الاتصال.")
 
-        suite = ParityTestSuite(args.py_url, args.rust_url, args.auth_key)
+        suite = ParityTestSuite(py_url, rust_url, args.auth_key)
         all_passed = suite.run_all(test_live_chat=not args.skip_chat)
 
         if args.report:
