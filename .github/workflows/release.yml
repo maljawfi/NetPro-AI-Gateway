@@ -5,6 +5,11 @@ on:
     tags:
       - "v*"
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version without leading v (e.g. 3.0.0)"
+        required: true
+        default: "3.0.0"
 
 permissions:
   contents: write
@@ -13,37 +18,50 @@ jobs:
   build-release:
     name: Build release artifacts
     runs-on: windows-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: edge-gateway
       - uses: actions/setup-node@v4
         with:
           node-version: "20"
           cache: npm
           cache-dependency-path: edge-frontend/package-lock.json
 
-      - name: Build Rust release binary
-        working-directory: edge-gateway
-        run: cargo build --release --locked
-
-      - name: Install frontend dependencies
-        working-directory: edge-frontend
-        run: npm ci
-
-      - name: Build frontend (production)
-        working-directory: edge-frontend
-        run: npm run build
-
-      - name: Assemble release package
+      - name: Resolve release version
+        id: meta
         shell: pwsh
-        run: ./scripts/build-release.ps1 -SkipBuild
+        run: |
+          $version = "${{ github.event.inputs.version }}"
+          if ($env:GITHUB_REF -match '^refs/tags/v(.+)$') {
+            $version = $Matches[1]
+          }
+          if (-not $version) { throw "Could not resolve release version" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          Write-Host "Release version: v$version"
 
-      - name: Upload release assets
+      - name: Build and assemble release package
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -Version "${{ steps.meta.outputs.version }}"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NetPro-AI-Gateway-${{ steps.meta.outputs.version }}-win64
+          path: dist/*.zip
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v${{ steps.meta.outputs.version }}
+          name: NetPro AI Gateway v${{ steps.meta.outputs.version }}
           files: dist/*.zip
           generate_release_notes: true
         env:

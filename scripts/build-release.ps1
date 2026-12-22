@@ -15,6 +15,9 @@ param (
 
 $ErrorActionPreference = "Stop"
 
+$Version = "$Version".Trim().TrimStart("v", "V")
+if (-not $Version) { throw "Version must not be empty." }
+
 $RootPath = (Resolve-Path "$PSScriptRoot\..").Path
 $RustPath = Join-Path $RootPath "edge-gateway"
 $FrontendPath = Join-Path $RootPath "edge-frontend"
@@ -85,7 +88,7 @@ $rootFiles = @(
     "start-stack.bat", "stop-stack.bat", "restart-stack.bat", "status-stack.bat", "watch-stack.bat",
     "verify-build.bat", "verify-build.ps1",
     "gateway-config.example.json",
-    "README.md", "RUNBOOK.md", "ARCHITECTURE.md", "CHANGELOG.md",
+    "README.md", "README.en.md", "RUNBOOK.md", "ARCHITECTURE.md", "CHANGELOG.md",
     "LICENSE", "NOTICE", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md",
     ".gitignore"
 )
