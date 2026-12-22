@@ -1,0 +1,50 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    name: Build release artifacts
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: npm
+          cache-dependency-path: edge-frontend/package-lock.json
+
+      - name: Build Rust release binary
+        working-directory: edge-gateway
+        run: cargo build --release --locked
+
+      - name: Install frontend dependencies
+        working-directory: edge-frontend
+        run: npm ci
+
+      - name: Build frontend (production)
+        working-directory: edge-frontend
+        run: npm run build
+
+      - name: Assemble release package
+        shell: pwsh
+        run: ./scripts/build-release.ps1 -SkipBuild
+
+      - name: Upload release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*.zip
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

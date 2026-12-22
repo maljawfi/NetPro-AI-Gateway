@@ -1,3 +1,13 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! NetPro AI Gateway — Rust Edge Engine library.
+//! محرك التوجيه عالي الأداء (Axum + Tokio): يوفّر واجهات OpenAI المتوافقة
+//! (/v1/models, /v1/chat/completions) وإدارة الإعدادات والمزودين والسلاسل
+//! والقواطع والكاش والمفاتيح والقياس، ويتشارك `gateway-config.json` مع بوابة Python.
+//!
+//! البنية: كل وحدة مسؤولة عن ميزة مستقلة (cache, circuit_breaker, key_rotation,
+//! latency, rate_limiter, routing, telemetry) وتُربط في `AppState` و`build_app`.
+
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! EMA (exponential moving average) latency tracker used by routing strategies.
+//! متتبع زمن استجابة تناقصي لكل مزود يُستخدم لترتيب المرشحين في استراتيجيات
+//! السلاسل (fastest / priority) مع حد أدنى للعينات قبل الاعتماد على القياس.
+
 use std::collections::HashMap;
 use std::sync::RwLock;
 

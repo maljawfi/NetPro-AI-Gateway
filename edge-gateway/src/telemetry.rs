@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Runtime telemetry: recent-requests ring buffer and usage counters.
+//! قياس التشغيل: حلقة دائرية لآخر الطلبات وعدّادات الاستهلاك والكمون والكاش
+//! لكل مزود دون تسجيل محتوى الرسائل أو المفاتيح الخام.
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::RwLock;
 

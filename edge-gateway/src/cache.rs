@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! In-memory response cache with TTL + LRU eviction.
+//! ذاكرة مؤقتة للردود غير المتدفقة مع صلاحية زمنية (TTL) وسياسة إخلاء LRU.
+//! مفاتيح التخزين حتمية وتستثني طلبات البث والطلبات عالية العشوائية (temperature).
+
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;

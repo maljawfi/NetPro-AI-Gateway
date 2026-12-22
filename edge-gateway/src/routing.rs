@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Model resolution: chains/aliases -> ordered candidate list.
+//! حل الأسماء: يفك سلاسل الاحتياط وصيغة provider/model ويحسب ترتيب المرشحين
+//! حسب الاستراتيجية (ordered/fastest/priority/weighted) مع تخطي القواطع المفتوحة.
+
 use std::collections::HashMap;
 
 use crate::circuit_breaker::{CircuitBreakerRegistry, CircuitStatus};

@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! API key rotation per provider with round-robin and cooldown failover.
+//! تدوير مفاتيح API لكل مزود: توزيع دوري، تهدئة مؤقتة عند 401/403/429،
+//! واستبدال المفتاح فوراً دون إظهار القيمة الخام في أي استجابة إدارية.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::RwLock;

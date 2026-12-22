@@ -330,7 +330,7 @@ cargo test --test fallback_and_circuit_tests
 ```
 
 ### تشغيل واجهة Next.js:
-انقر على `start-edge-stack.bat` أو نفذ:
+انقر على `start-stack.bat` أو نفذ:
 ```bash
 cd edge-frontend
 npm run dev

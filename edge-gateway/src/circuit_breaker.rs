@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Per-provider circuit breaker: Closed -> Open -> HalfOpen -> Closed.
+//! قاطع دائرة لكل مزود: يفتح بعد عدد متتالي من الأخطاء وتُتخطّى المزودات المفتوحة
+//! تلقائياً في التوجيه حتى انتهاء مهلة التبريد، ثم يجري فحص نصف-مفتوح.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, RwLock};

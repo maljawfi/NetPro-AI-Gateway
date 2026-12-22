@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Token-bucket rate limiter keyed by client identity.
+//! محدد معدل قائم على دلو الرموز (Token Bucket) لكل عميل، مع دعم الدفعات
+//! المفاجئة وإرجاع 429 + Retry-After عند التجاوز. معطل افتراضياً.
 use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};

@@ -7,19 +7,29 @@
     "build": "next build",
     "start": "next start -p 3000",
     "lint": "next lint",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "build:desktop": "node scripts/build-desktop.mjs",
+    "desktop:dev": "python scripts/generate-icon.py && tauri dev",
+    "desktop:build": "npm run desktop:prepare && tauri build",
+    "desktop:msix": "python scripts/build-msix.py",
+    "desktop:prepare": "python scripts/generate-icon.py && npm run desktop:sidecar",
+    "desktop:sidecar": "python scripts/package-sidecar.py"
   },
   "dependencies": {
+    "@tauri-apps/api": "^2.12.5",
     "lucide-react": "^0.454.0",
     "next": "^14.2.15",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.12.6",
     "@types/node": "^20",
     "@types/react": "^18",
     "@types/react-dom": "^18",
     "autoprefixer": "^10.4.20",
+    "eslint": "^8.57.1",
+    "eslint-config-next": "^14.2.35",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.14",
     "typescript": "^5"

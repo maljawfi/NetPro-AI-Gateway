@@ -1,3 +1,10 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Integration tests for fallback chains, circuit breakers, SSE and Manus routing.
+//! اختبارات تكامل مستقلة تشغّل خوادم وهمية محلية (بدون إنترنت) وتتحقق من:
+//! التحويل الاحتياطي عند 429/503، عدم التحويل عند 400، فتح القاطع وتخطيه،
+//! إعادة الضبط اليدوي، البث SSE، واستنفاد المرشحين.
+
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};

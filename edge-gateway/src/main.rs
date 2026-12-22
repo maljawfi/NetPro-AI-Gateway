@@ -1,3 +1,9 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 NetPro AI Gateway contributors
+//! Binary entry point for the Rust edge gateway.
+//! نقطة تشغيل المحرك: تحميل التكوين، تهيئة الحالة المشتركة، وتشغيل خادم Axum
+//! مع أخذ المنفذ من GATEWAY_PORT ثم gateway-config.json ثم القيمة الافتراضية 8787.
+
 use std::{
     collections::HashMap,
     net::SocketAddr,

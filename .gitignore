@@ -1,15 +1,20 @@
-# Logs
-logs/
-*.log
+# ============================================================
+# NetPro AI Gateway - Git ignore rules
+# ============================================================
 
-# Runtime PIDs and temp files
+# Logs & runtime state
+logs/
 .run/
+*.log
 *.pid
 *.tmp
 
 # Python artifacts
 __pycache__/
 *.pyc
+*.pyo
+.venv/
+venv/
 
 # Rust artifacts
 edge-gateway/target/
@@ -21,15 +26,46 @@ edge-frontend/node_modules/
 edge-frontend/.next/
 edge-frontend/out/
 edge-frontend/build/
+edge-frontend/tsconfig.tsbuildinfo
 
-# Real Gateway config (never commit real secrets)
+# Tauri desktop build artifacts
+edge-frontend/src-tauri/target/
+edge-frontend/src-tauri/binaries/
+edge-frontend/src-tauri/sidecar-build/
+edge-frontend/src-tauri/msix-assets/
+edge-frontend/src-tauri/gen/
+
+# Real Gateway config & runtime data (NEVER commit secrets or user data)
 gateway-config.json
+gateway-config-export.json
 *.gateway-config.*.tmp
+gateway-users.json
+gateway-usage.json
+gateway-requests.log
+gateway-chats*.json
+gateway-projects*.json
+gateway-memory.json
+gateway-projects/
+gateway-data/
 
-# Test reports
+# Environment files
+.env
+.env.*
+!.env.example
+
+# Test / parity reports
 parity-report*.json
 target/test_cfg_*.json
 
 # Backups
+backup/
 backups/
 
+# Local editor / agent manager state
+.kilo/
+.vscode/
+.idea/
+
+# Release output (built locally by scripts/build-release.ps1)
+dist/
+release/
