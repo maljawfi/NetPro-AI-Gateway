@@ -1,16 +1,20 @@
-# NetPro AI Gateway - Production Release Packager (Windows PowerShell)
-# Builds the Rust engine and Next.js dashboard (unless -SkipBuild) and assembles
-# a clean, secret-free release archive under dist/ with SHA256 checksums.
+# NetPro AI Gateway - Production Release Builder (Windows PowerShell)
+# Builds the Rust engine and Next.js dashboard (unless -SkipBuild), stages a
+# clean secret-free package, compiles the Inno Setup installer via ISCC.exe,
+# and writes dist/SHA256SUMS.txt for the resulting installer .exe.
 #
 # Usage:
 #   .\scripts\build-release.ps1
 #   .\scripts\build-release.ps1 -SkipBuild
 #   .\scripts\build-release.ps1 -Version 3.0.0
+#   .\scripts\build-release.ps1 -SkipBuild -Version 3.0.0 -IsccPath "C:\Program Files\Inno Setup 7\ISCC.exe"
 
 [CmdletBinding()]
 param (
     [string]$Version = "3.0.0",
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [string]$IsccPath = "",
+    [switch]$KeepStage
 )
 
 $ErrorActionPreference = "Stop"
@@ -25,7 +29,9 @@ $DistPath = Join-Path $RootPath "dist"
 $StageRoot = Join-Path $DistPath "stage"
 $PackageName = "NetPro-AI-Gateway-$Version-win64"
 $PackagePath = Join-Path $StageRoot $PackageName
-$ZipPath = Join-Path $DistPath "$PackageName.zip"
+$SetupPath = Join-Path $DistPath "$PackageName-setup.exe"
+$SumsPath = Join-Path $DistPath "SHA256SUMS.txt"
+$IssPath = Join-Path $RootPath "installer\NetPro-AI-Gateway.iss"
 
 function Copy-Required {
     param ([string]$Source, [string]$Destination)
@@ -35,12 +41,40 @@ function Copy-Required {
     Copy-Item -LiteralPath $Source -Destination $Destination -Recurse -Force
 }
 
+function Resolve-Iscc {
+    param ([string]$Explicit)
+    if ($Explicit) {
+        if (Test-Path -LiteralPath $Explicit) { return (Resolve-Path -LiteralPath $Explicit).Path }
+        throw "ISCC.exe not found at: $Explicit"
+    }
+    if ($env:ISCC_PATH -and (Test-Path -LiteralPath $env:ISCC_PATH)) {
+        return (Resolve-Path -LiteralPath $env:ISCC_PATH).Path
+    }
+    $cmd = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $programFiles = $env:ProgramFiles
+    $programFilesX86 = [Environment]::GetEnvironmentVariable("ProgramFiles(x86)")
+    $localPrograms = Join-Path $env:LOCALAPPDATA "Programs"
+    $candidates = @(
+        (Join-Path $programFiles "Inno Setup 7\ISCC.exe"),
+        (Join-Path $programFilesX86 "Inno Setup 7\ISCC.exe"),
+        (Join-Path $programFiles "Inno Setup 6\ISCC.exe"),
+        (Join-Path $programFilesX86 "Inno Setup 6\ISCC.exe"),
+        (Join-Path $localPrograms "Inno Setup 7\ISCC.exe"),
+        (Join-Path $localPrograms "Inno Setup 6\ISCC.exe")
+    )
+    foreach ($candidate in $candidates) {
+        if ($candidate -and (Test-Path -LiteralPath $candidate)) { return $candidate }
+    }
+    throw "ISCC.exe (Inno Setup 7/6) not found. Install Inno Setup or pass -IsccPath / set ISCC_PATH."
+}
+
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  NetPro AI Gateway - Release Packager v$Version" -ForegroundColor Cyan
+Write-Host "  NetPro AI Gateway - Installer Builder v$Version" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
 if (-not $SkipBuild) {
-    Write-Host "[1/3] Building Rust engine (release)..." -ForegroundColor Yellow
+    Write-Host "[1/4] Building Rust engine (release)..." -ForegroundColor Yellow
     Push-Location $RustPath
     try {
         & cargo build --release --locked
@@ -49,7 +83,7 @@ if (-not $SkipBuild) {
         Pop-Location
     }
 
-    Write-Host "[2/3] Building Next.js dashboard..." -ForegroundColor Yellow
+    Write-Host "[2/4] Building Next.js dashboard..." -ForegroundColor Yellow
     Push-Location $FrontendPath
     try {
         if (-not (Test-Path (Join-Path $FrontendPath "node_modules"))) {
@@ -62,11 +96,11 @@ if (-not $SkipBuild) {
         Pop-Location
     }
 } else {
-    Write-Host "[1/3] Skipping build (-SkipBuild)." -ForegroundColor Yellow
-    Write-Host "[2/3] Skipping build (-SkipBuild)." -ForegroundColor Yellow
+    Write-Host "[1/4] Skipping build (-SkipBuild)." -ForegroundColor Yellow
+    Write-Host "[2/4] Skipping build (-SkipBuild)." -ForegroundColor Yellow
 }
 
-Write-Host "[3/3] Assembling clean release package..." -ForegroundColor Yellow
+Write-Host "[3/4] Staging clean production files..." -ForegroundColor Yellow
 
 $RustBinary = Join-Path $RustPath "target\release\edge-gateway.exe"
 if (-not (Test-Path -LiteralPath $RustBinary)) {
@@ -140,26 +174,51 @@ New-Item -ItemType Directory -Path $testsTarget -Force | Out-Null
 Copy-Item -Path (Join-Path $RootPath "tests\*") -Destination $testsTarget -Recurse -Force
 
 # --- Safety check: no real secrets or runtime data ---
-$forbidden = @("gateway-config.json", "gateway-users.json", "gateway-usage.json", "gateway-requests.log", "gateway-memory.json")
-foreach ($f in $forbidden) {
+$forbiddenNames = @(
+    "gateway-config.json", "gateway-users.json", "gateway-usage.json",
+    "gateway-requests.log", "gateway-memory.json", ".env",
+    "gateway-chats.json", "gateway-projects.json"
+)
+foreach ($f in $forbiddenNames) {
     $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force -Filter $f -ErrorAction SilentlyContinue
     if ($hit) { throw "Refusing to package runtime/secret file: $($hit.FullName)" }
 }
-
-# --- Checksums manifest ---
-$sumsFile = Join-Path $PackagePath "SHA256SUMS.txt"
-$lines = Get-ChildItem -LiteralPath $PackagePath -Recurse -File | Where-Object { $_.Name -ne "SHA256SUMS.txt" } | Sort-Object FullName | ForEach-Object {
-    $rel = $_.FullName.Substring($PackagePath.Length + 1).Replace('\', '/')
-    $hash = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLower()
-    "$hash  $rel"
+$forbiddenPatterns = @("gateway-chats-*.json", "gateway-projects-*.json")
+foreach ($pattern in $forbiddenPatterns) {
+    $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force -Filter $pattern -ErrorAction SilentlyContinue
+    if ($hit) { throw "Refusing to package runtime/secret file: $($hit.FullName)" }
 }
-Set-Content -LiteralPath $sumsFile -Value $lines -Encoding ASCII
+$forbiddenDirs = @("gateway-projects")
+foreach ($d in $forbiddenDirs) {
+    $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -Directory -Force -Filter $d -ErrorAction SilentlyContinue
+    if ($hit) { throw "Refusing to package runtime data directory: $($hit.FullName)" }
+}
+Write-Host "      Safety check passed: no secret/runtime data in staged files." -ForegroundColor Gray
 
-if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
-Compress-Archive -Path (Join-Path $StageRoot $PackageName) -DestinationPath $ZipPath -CompressionLevel Optimal
-Remove-Item -LiteralPath $StageRoot -Recurse -Force
+# --- Compile Inno Setup installer ---
+Write-Host "[4/4] Compiling Inno Setup installer..." -ForegroundColor Yellow
+$iscc = Resolve-Iscc -Explicit $IsccPath
+if (-not (Test-Path -LiteralPath $IssPath)) { throw "Installer script not found: $IssPath" }
+if (Test-Path -LiteralPath $SetupPath) { Remove-Item -LiteralPath $SetupPath -Force }
+
+& $iscc "/DAppVersion=$Version" "/DStageDir=$PackagePath" $IssPath
+if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+if (-not (Test-Path -LiteralPath $SetupPath)) { throw "Installer output missing: $SetupPath" }
+
+# --- Checksum manifest for the installer executable ---
+$hash = (Get-FileHash -LiteralPath $SetupPath -Algorithm SHA256).Hash.ToLower()
+Set-Content -LiteralPath $SumsPath -Value "$hash  $(Split-Path -Leaf $SetupPath)" -Encoding ASCII
+
+# --- Cleanup ---
+if (-not $KeepStage) {
+    Remove-Item -LiteralPath $StageRoot -Recurse -Force
+}
+$legacyZip = Join-Path $DistPath "$PackageName.zip"
+if (Test-Path -LiteralPath $legacyZip) { Remove-Item -LiteralPath $legacyZip -Force }
 
 Write-Host ""
-Write-Host "[OK] Release package created:" -ForegroundColor Green
-Write-Host "     $ZipPath" -ForegroundColor Green
-Write-Host "     Size: $([math]::Round((Get-Item -LiteralPath $ZipPath).Length / 1MB, 2)) MB"
+Write-Host "[OK] Windows installer created:" -ForegroundColor Green
+Write-Host "     $SetupPath" -ForegroundColor Green
+Write-Host "     Size: $([math]::Round((Get-Item -LiteralPath $SetupPath).Length / 1MB, 2)) MB"
+Write-Host "     SHA256SUMS: $SumsPath" -ForegroundColor Green
+Write-Host "     SHA256: $hash" -ForegroundColor Gray

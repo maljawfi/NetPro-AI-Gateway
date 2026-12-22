@@ -46,15 +46,34 @@ jobs:
           "version=$version" >> $env:GITHUB_OUTPUT
           Write-Host "Release version: v$version"
 
-      - name: Build and assemble release package
+      - name: Ensure Inno Setup (ISCC.exe)
+        shell: pwsh
+        run: |
+          $candidates = @(
+            "${env:ProgramFiles}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 7\ISCC.exe",
+            "${env:ProgramFiles}\Inno Setup 6\ISCC.exe",
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          )
+          if ($candidates | Where-Object { Test-Path -LiteralPath $_ }) {
+            Write-Host "Inno Setup compiler found."
+            exit 0
+          }
+          Write-Host "ISCC.exe not found; installing Inno Setup via Chocolatey..."
+          choco install innosetup -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install Inno Setup" }
+
+      - name: Build and assemble installer
         shell: pwsh
         run: ./scripts/build-release.ps1 -Version "${{ steps.meta.outputs.version }}"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NetPro-AI-Gateway-${{ steps.meta.outputs.version }}-win64
-          path: dist/*.zip
+          name: NetPro-AI-Gateway-${{ steps.meta.outputs.version }}-win64-setup
+          path: |
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
           if-no-files-found: error
 
       - name: Publish GitHub Release
@@ -62,7 +81,9 @@ jobs:
         with:
           tag_name: v${{ steps.meta.outputs.version }}
           name: NetPro AI Gateway v${{ steps.meta.outputs.version }}
-          files: dist/*.zip
+          files: |
+            dist/*-setup.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
