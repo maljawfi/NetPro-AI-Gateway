@@ -1,7 +1,11 @@
-# NetPro AI Gateway - Production Release Builder (Windows PowerShell)
-# Builds the Rust engine and Next.js dashboard (unless -SkipBuild), stages a
-# clean secret-free package, compiles the Inno Setup installer via ISCC.exe,
-# and writes dist/SHA256SUMS.txt for the resulting installer .exe.
+# NetPro AI Gateway - Tauri Desktop Installer Builder (Windows PowerShell)
+# 1) Builds the Tauri desktop application (unless -SkipBuild): Next.js static
+#    export + Python sidecar (PyInstaller) + Rust release binary.
+# 2) Verifies the required Tauri release artifacts exist.
+# 3) Stages a minimal audit copy and verifies it contains only the allowed
+#    production files (no runtime data / secrets).
+# 4) Compiles the Inno Setup installer via ISCC.exe and writes
+#    dist/SHA256SUMS.txt for the resulting installer .exe.
 #
 # Usage:
 #   .\scripts\build-release.ps1
@@ -23,8 +27,10 @@ $Version = "$Version".Trim().TrimStart("v", "V")
 if (-not $Version) { throw "Version must not be empty." }
 
 $RootPath = (Resolve-Path "$PSScriptRoot\..").Path
-$RustPath = Join-Path $RootPath "edge-gateway"
 $FrontendPath = Join-Path $RootPath "edge-frontend"
+$TauriReleasePath = Join-Path $FrontendPath "src-tauri\target\release"
+$TauriAppExe = Join-Path $TauriReleasePath "netpro-desktop.exe"
+$TauriSidecarExe = Join-Path $TauriReleasePath "netpro-gateway.exe"
 $DistPath = Join-Path $RootPath "dist"
 $StageRoot = Join-Path $DistPath "stage"
 $PackageName = "NetPro-AI-Gateway-$Version-win64"
@@ -70,138 +76,85 @@ function Resolve-Iscc {
 }
 
 Write-Host "============================================================" -ForegroundColor Cyan
-Write-Host "  NetPro AI Gateway - Installer Builder v$Version" -ForegroundColor Cyan
+Write-Host "  NetPro AI Gateway - Tauri Installer Builder v$Version" -ForegroundColor Cyan
 Write-Host "============================================================" -ForegroundColor Cyan
 
+# --- [1/4] Build Tauri desktop app ---
 if (-not $SkipBuild) {
-    Write-Host "[1/4] Building Rust engine (release)..." -ForegroundColor Yellow
-    Push-Location $RustPath
-    try {
-        & cargo build --release --locked
-        if ($LASTEXITCODE -ne 0) { throw "cargo build --release failed" }
-    } finally {
-        Pop-Location
-    }
-
-    Write-Host "[2/4] Building Next.js dashboard..." -ForegroundColor Yellow
+    Write-Host "[1/4] Building Tauri desktop application (release)..." -ForegroundColor Yellow
     Push-Location $FrontendPath
     try {
         if (-not (Test-Path (Join-Path $FrontendPath "node_modules"))) {
             & npm ci
             if ($LASTEXITCODE -ne 0) { throw "npm ci failed" }
         }
-        & npm run build
-        if ($LASTEXITCODE -ne 0) { throw "npm run build failed" }
+        & python -c "import PyInstaller" 2>$null
+        if ($LASTEXITCODE -ne 0) {
+            throw "PyInstaller is required to build the gateway sidecar. Install it with: python -m pip install pyinstaller"
+        }
+        & npm run desktop:build
+        if ($LASTEXITCODE -ne 0) { throw "npm run desktop:build failed" }
     } finally {
         Pop-Location
     }
 } else {
-    Write-Host "[1/4] Skipping build (-SkipBuild)." -ForegroundColor Yellow
-    Write-Host "[2/4] Skipping build (-SkipBuild)." -ForegroundColor Yellow
+    Write-Host "[1/4] Skipping Tauri build (-SkipBuild)." -ForegroundColor Yellow
 }
 
-Write-Host "[3/4] Staging clean production files..." -ForegroundColor Yellow
-
-$RustBinary = Join-Path $RustPath "target\release\edge-gateway.exe"
-if (-not (Test-Path -LiteralPath $RustBinary)) {
-    throw "Rust release binary missing: $RustBinary (run without -SkipBuild first)"
+# --- [2/4] Verify Tauri release artifacts ---
+Write-Host "[2/4] Verifying Tauri release artifacts..." -ForegroundColor Yellow
+if (-not (Test-Path -LiteralPath $TauriAppExe)) {
+    throw "Tauri desktop executable missing: $TauriAppExe (run without -SkipBuild first)"
 }
-if (-not (Test-Path (Join-Path $FrontendPath ".next"))) {
-    throw "Next.js build output missing: edge-frontend/.next (run without -SkipBuild first)"
+if (-not (Test-Path -LiteralPath $TauriSidecarExe)) {
+    throw "Gateway sidecar missing: $TauriSidecarExe (run without -SkipBuild first)"
 }
+Write-Host "      Found: netpro-desktop.exe + netpro-gateway.exe" -ForegroundColor Gray
 
+# --- [3/4] Stage minimal audit copy + safety check ---
+Write-Host "[3/4] Staging and verifying production file set..." -ForegroundColor Yellow
 if (Test-Path -LiteralPath $StageRoot) { Remove-Item -LiteralPath $StageRoot -Recurse -Force }
 if (-not (Test-Path -LiteralPath $DistPath)) { New-Item -ItemType Directory -Path $DistPath -Force | Out-Null }
 New-Item -ItemType Directory -Path $PackagePath -Force | Out-Null
 
-# --- Root runtime files ---
-$rootFiles = @(
-    "ai-gateway.py", "ai-api-proxy.py", "ai-api-tester.html",
-    "start-gateway.bat", "start-gateway-silent.vbs", "stop-gateway.bat",
-    "start.bat", "stop.bat",
-    "start-stack.bat", "stop-stack.bat", "restart-stack.bat", "status-stack.bat", "watch-stack.bat",
-    "verify-build.bat", "verify-build.ps1",
-    "gateway-config.example.json",
-    "README.md", "README.en.md", "RUNBOOK.md", "ARCHITECTURE.md", "CHANGELOG.md",
-    "LICENSE", "NOTICE", "CONTRIBUTING.md", "SECURITY.md", "CODE_OF_CONDUCT.md",
-    ".gitignore"
-)
-foreach ($f in $rootFiles) {
+Copy-Item -LiteralPath $TauriAppExe -Destination (Join-Path $PackagePath "netpro-desktop.exe") -Force
+Copy-Item -LiteralPath $TauriSidecarExe -Destination (Join-Path $PackagePath "netpro-gateway.exe") -Force
+$docFiles = @("README.md", "README.en.md", "LICENSE", "NOTICE", "gateway-config.example.json")
+foreach ($f in $docFiles) {
     Copy-Required (Join-Path $RootPath $f) (Join-Path $PackagePath $f)
 }
 
-# --- Launcher / release docs ---
-New-Item -ItemType Directory -Path (Join-Path $PackagePath "scripts\windows") -Force | Out-Null
-Copy-Required (Join-Path $RootPath "scripts\windows\manage.ps1") (Join-Path $PackagePath "scripts\windows\manage.ps1")
-Copy-Required (Join-Path $RootPath "scripts\windows\manage.bat") (Join-Path $PackagePath "scripts\windows\manage.bat")
+# Strict allowlist: nothing outside this list may exist in the staged set.
+$expectedFiles = @(
+    "netpro-desktop.exe", "netpro-gateway.exe",
+    "README.md", "README.en.md", "LICENSE", "NOTICE",
+    "gateway-config.example.json"
+) | Sort-Object
+$actualFiles = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force |
+    ForEach-Object { $_.FullName.Substring($PackagePath.Length + 1).Replace('\', '/') } |
+    Sort-Object
+$unexpected = @($actualFiles | Where-Object { $_ -notin $expectedFiles })
+$missing = @($expectedFiles | Where-Object { $_ -notin $actualFiles })
+if ($unexpected.Count -gt 0) { throw "Unexpected files in installer staging: $($unexpected -join ', ')" }
+if ($missing.Count -gt 0) { throw "Missing expected files in installer staging: $($missing -join ', ')" }
 
-# --- Optional docs folder (releasing guide) ---
-$docsTarget = Join-Path $PackagePath "docs"
-New-Item -ItemType Directory -Path $docsTarget -Force | Out-Null
-if (Test-Path -LiteralPath (Join-Path $RootPath "docs\RELEASING.md")) {
-    Copy-Item -LiteralPath (Join-Path $RootPath "docs\RELEASING.md") -Destination (Join-Path $docsTarget "RELEASING.md") -Force
-}
+# Explicit forbidden checks (defense in depth): secrets, runtime data, debug symbols.
+$forbiddenFilePattern = '^(gateway-(config|users|usage|requests\.log|memory|chats|projects)|\.env)'
+$forbiddenCacheFiles = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force |
+    Where-Object { $_.Name -match $forbiddenFilePattern -and $_.Name -ne 'gateway-config.example.json' }
+if ($forbiddenCacheFiles) { throw "Refusing to package runtime/secret file: $($forbiddenCacheFiles.FullName -join ', ')" }
+$forbiddenExtensions = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force |
+    Where-Object { $_.Extension -in '.pdb', '.exp', '.lib', '.log', '.tmp', '.bak' }
+if ($forbiddenExtensions) { throw "Refusing to package debug/runtime artifact: $($forbiddenExtensions.FullName -join ', ')" }
+Write-Host "      Staging verified: exactly $($actualFiles.Count) allowed production files, no secrets/runtime data." -ForegroundColor Gray
 
-# --- Rust engine binary ---
-$engineDir = Join-Path $PackagePath "edge-gateway"
-New-Item -ItemType Directory -Path $engineDir -Force | Out-Null
-Copy-Item -LiteralPath $RustBinary -Destination (Join-Path $engineDir "edge-gateway.exe") -Force
-Copy-Required (Join-Path $RustPath "Cargo.toml") (Join-Path $engineDir "Cargo.toml")
-Copy-Required (Join-Path $RustPath "Cargo.lock") (Join-Path $engineDir "Cargo.lock")
-
-# --- Next.js production dashboard ---
-$feDir = Join-Path $PackagePath "edge-frontend"
-New-Item -ItemType Directory -Path $feDir -Force | Out-Null
-Copy-Required (Join-Path $FrontendPath ".next") (Join-Path $feDir ".next")
-# Exclude Next.js build cache (large and machine-specific)
-$nextCache = Join-Path $feDir ".next\cache"
-if (Test-Path -LiteralPath $nextCache) { Remove-Item -LiteralPath $nextCache -Recurse -Force }
-Copy-Required (Join-Path $FrontendPath "public") (Join-Path $feDir "public")
-foreach ($f in @("package.json", "package-lock.json", "next.config.mjs", "postcss.config.js", "tailwind.config.js", "tsconfig.json", "next-env.d.ts")) {
-    $src = Join-Path $FrontendPath $f
-    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $feDir $f) -Force }
-}
-$feSrc = Join-Path $FrontendPath "src"
-if (Test-Path -LiteralPath $feSrc) {
-    $feSrcTarget = Join-Path $feDir "src"
-    New-Item -ItemType Directory -Path $feSrcTarget -Force | Out-Null
-    Copy-Item -Path (Join-Path $feSrc "*") -Destination $feSrcTarget -Recurse -Force -Exclude "*.map"
-}
-
-# --- Tests (optional, source-level verification) ---
-$testsTarget = Join-Path $PackagePath "tests"
-New-Item -ItemType Directory -Path $testsTarget -Force | Out-Null
-Copy-Item -Path (Join-Path $RootPath "tests\*") -Destination $testsTarget -Recurse -Force
-
-# --- Safety check: no real secrets or runtime data ---
-$forbiddenNames = @(
-    "gateway-config.json", "gateway-users.json", "gateway-usage.json",
-    "gateway-requests.log", "gateway-memory.json", ".env",
-    "gateway-chats.json", "gateway-projects.json"
-)
-foreach ($f in $forbiddenNames) {
-    $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force -Filter $f -ErrorAction SilentlyContinue
-    if ($hit) { throw "Refusing to package runtime/secret file: $($hit.FullName)" }
-}
-$forbiddenPatterns = @("gateway-chats-*.json", "gateway-projects-*.json")
-foreach ($pattern in $forbiddenPatterns) {
-    $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -File -Force -Filter $pattern -ErrorAction SilentlyContinue
-    if ($hit) { throw "Refusing to package runtime/secret file: $($hit.FullName)" }
-}
-$forbiddenDirs = @("gateway-projects")
-foreach ($d in $forbiddenDirs) {
-    $hit = Get-ChildItem -LiteralPath $PackagePath -Recurse -Directory -Force -Filter $d -ErrorAction SilentlyContinue
-    if ($hit) { throw "Refusing to package runtime data directory: $($hit.FullName)" }
-}
-Write-Host "      Safety check passed: no secret/runtime data in staged files." -ForegroundColor Gray
-
-# --- Compile Inno Setup installer ---
+# --- [4/4] Compile Inno Setup installer ---
 Write-Host "[4/4] Compiling Inno Setup installer..." -ForegroundColor Yellow
 $iscc = Resolve-Iscc -Explicit $IsccPath
 if (-not (Test-Path -LiteralPath $IssPath)) { throw "Installer script not found: $IssPath" }
 if (Test-Path -LiteralPath $SetupPath) { Remove-Item -LiteralPath $SetupPath -Force }
 
-& $iscc "/DAppVersion=$Version" "/DStageDir=$PackagePath" $IssPath
+& $iscc "/DAppVersion=$Version" $IssPath
 if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
 if (-not (Test-Path -LiteralPath $SetupPath)) { throw "Installer output missing: $SetupPath" }
 
