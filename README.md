@@ -1,5 +1,7 @@
 # NetPro AI Gateway v3.0 — بوابة ذكاء اصطناعي متكاملة
 
+> **اللغة:** **العربية** | [English](README.en.md)
+
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 > **مشروع مفتوح المصدر (Open Source)** مرخّص تحت **MIT License** — انظر [LICENSE](LICENSE) و[NOTICE](NOTICE).
