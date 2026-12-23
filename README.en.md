@@ -29,6 +29,15 @@ The system has been extended with a high-performance routing engine and a modern
 
 ---
 
+## 📸 Screenshots
+
+| Screenshot | Description |
+| --- | --- |
+| ![Desktop application](<Screenshots/Screenshot 2026-12-23 025429.png>) | **NetPro AI Desktop** app on Windows: gateway in the ready state, port `8787`, masked API key, and Kilo Code connection guidance. |
+| ![Browser dashboard](<Screenshots/Screenshot 2026-12-23 025509.png>) | Browser dashboard (**NetPro AI Gateway v3.0**): Kilo Code connection settings, default gateway key `anykey`, and a sample provider configuration. |
+
+---
+
 ## 📦 Install from a Release (GitHub Releases)
 
 1. Download the latest `NetPro-AI-Gateway-<version>-win64.zip` from the **Releases** page.

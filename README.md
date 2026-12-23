@@ -29,6 +29,15 @@
 
 ---
 
+## 📸 لقطات الشاشة
+
+| اللقطة | الوصف |
+| --- | --- |
+| ![تطبيق سطح المكتب](<Screenshots/Screenshot 2026-12-23 025429.png>) | تطبيق **NetPro AI Desktop** على Windows: حالة البوابة «جاهز»، المنفذ `8787`، مفتاح API مُخفى، وإرشادات ربط Kilo Code. |
+| ![لوحة التحكم في المتصفح](<Screenshots/Screenshot 2026-12-23 025509.png>) | لوحة التحكم في المتصفح (**NetPro AI Gateway v3.0**): إعدادات اتصال Kilo Code، مفتاح البوابة الافتراضي `anykey`، ونموذج إعداد مزود. |
+
+---
+
 ## 📦 التثبيت من الإصدار الجاهز (GitHub Releases)
 
 1. حمّل أحدث ملف `NetPro-AI-Gateway-<version>-win64.zip` من صفحة **Releases**.
